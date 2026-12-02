@@ -1,0 +1,6 @@
+/out/
+/build/
+/debian/.debhelper/
+/debian/files
+/debian/pieinput/
+/debian/*.substvars

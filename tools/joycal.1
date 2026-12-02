@@ -1,0 +1,77 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\" Copyright (c) 2026 The Blueberry Pie OS Authors
+.TH JOYCAL 1 "26 November 2026" "pieinput 1"
+.SH NAME
+joycal \- calibrate PIE gamepad axes
+.SH SYNOPSIS
+.B joycal
+.RB [ \-a " | " \-s ]
+.SH DESCRIPTION
+Without an option,
+.B joycal
+asks the user to move both sticks around fully and then let go.
+Press Enter after moving and releasing the sticks.
+The program captures the range from raw samples and takes the median
+of seventeen samples for each centre.
+It opens the gamepad during sampling so that axis polling is active.
+.PP
+The observed range must contain the centre.
+The current direction of every axis is preserved.
+Calibration is applied through
+.B hw.pieinput.axisN
+and saved atomically in
+.BR /etc/pie/gamepad.conf .
+If applying or saving fails, the program attempts to restore the old values.
+Applying and saving calibration require root.
+.SH OPTIONS
+.TP
+.B \-a
+Apply the calibration from
+.BR /etc/pie/gamepad.conf .
+Wait up to sixty seconds for the input sysctls to appear.
+Each axis is first set to the direction the file stores.
+Without that file, apply the board default
+.BI /usr/share/pieinput/boards/ TARGET .conf ,
+where
+.I TARGET
+is the
+.B hw.target
+sysctl.
+Exit successfully without output if neither file exists
+or the board has no
+.BR hw.target .
+If no axes are registered, report that calibration was skipped and exit
+successfully.
+The installed launch job runs this option once at load.
+.TP
+.B \-s
+Print the current min, center, max and flat for each axis.
+Flat is read-only, uses scaled units and is printed as a comment.
+This option does not require root.
+.SH FILES
+.TP
+.B /etc/pie/gamepad.conf
+One setting per line, in the form
+.BR axis0.min=1023 .
+Each axis needs min, center and max.
+The values use raw ADC units from 0 to 1023.
+An inverted axis has min greater than max.
+Unknown, duplicate or incomplete settings are rejected.
+.TP
+.BI /usr/share/pieinput/boards/ TARGET .conf
+Board defaults, one setting per line, in the form
+.BR axis2.invert=1 .
+A value of one runs the axis opposite to its device-tree direction,
+and zero restores that direction.
+Each unit keeps the centre it captured at start.
+Other or duplicate settings are rejected.
+.PP
+Flat and fuzz are fixed from the device tree when the input device registers.
+Calibration changes the raw-to-scaled mapping and preserves those advertised
+values.
+.SH EXIT STATUS
+Zero means success.
+One means a calibration, file or system error.
+Two means an invalid option.
+.SH SEE ALSO
+.BR gamepadtest (1)

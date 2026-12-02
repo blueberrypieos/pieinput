@@ -1,0 +1,5 @@
+tar-ignore
+tar-ignore = tests
+tar-ignore = out
+tar-ignore = build
+tar-ignore = .gitignore

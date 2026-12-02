@@ -1,0 +1,11 @@
+pieinput (1) blueberry-pie-os; urgency=medium
+
+  * pieinput.kext makes the device tree's GPIO keys, ADC keys and joysticks
+    into evdev devices: one gamepad, and one device for the other keys.
+  * The sticks are calibrated in the kernel, through hw.pieinput sysctls.
+    joycal sets and saves the calibration, and a LaunchDaemon applies it
+    at boot.
+  * gamepadtest asks for each control in turn and checks what it sends.
+  * On the RG353V, up on a stick is negative, as on other gamepads.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Wed, 02 Dec 2026 05:00:00 +0000

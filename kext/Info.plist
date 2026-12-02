@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: BSD-2-Clause -->
+<!-- Copyright (c) 2026 The Blueberry Pie OS Authors -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>English</string>
+	<key>CFBundleExecutable</key><string>pieinput</string>
+	<key>CFBundleIdentifier</key><string>com.blueberrypieos.iokit.pieinput</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>pieinput</string>
+	<key>CFBundlePackageType</key><string>KEXT</string>
+	<key>CFBundleShortVersionString</key><string>1.0</string>
+	<key>CFBundleVersion</key><string>1.0</string>
+	<key>OSBundleCompatibleVersion</key><string>1.0</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>GPIO Keys</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>com.blueberrypieos.iokit.pieinput</string>
+			<key>IOClass</key><string>PieInputNode</string>
+			<key>IOProviderClass</key><string>IOPlatformDevice</string>
+			<key>IONameMatch</key><string>gpio-keys</string>
+		</dict>
+		<key>ADC Keys</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>com.blueberrypieos.iokit.pieinput</string>
+			<key>IOClass</key><string>PieInputNode</string>
+			<key>IOProviderClass</key><string>IOPlatformDevice</string>
+			<key>IONameMatch</key><string>adc-keys</string>
+		</dict>
+		<key>ADC Joystick</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>com.blueberrypieos.iokit.pieinput</string>
+			<key>IOClass</key><string>PieInputNode</string>
+			<key>IOProviderClass</key><string>IOPlatformDevice</string>
+			<key>IONameMatch</key><string>adc-joystick</string>
+		</dict>
+		<key>RK3568 SARADC</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>com.blueberrypieos.iokit.pieinput</string>
+			<key>IOClass</key><string>PieInputSARADC</string>
+			<key>IOProviderClass</key><string>IOPlatformDevice</string>
+			<key>IONameMatch</key><string>rockchip,rk3568-saradc</string>
+		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.kpi.bsd</key><string>8.0</string>
+		<key>com.apple.kpi.iokit</key><string>8.0</string>
+		<key>com.apple.kpi.libkern</key><string>8.0</string>
+		<key>com.apple.kpi.mach</key><string>8.0</string>
+		<key>com.blueberrypieos.kpi.platform</key><string>1.0</string>
+	</dict>
+</dict>
+</plist>

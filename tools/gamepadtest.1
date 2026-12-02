@@ -1,0 +1,42 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\" Copyright (c) 2026 The Blueberry Pie OS Authors
+.TH GAMEPADTEST 1 "26 November 2026" "pieinput 1"
+.SH NAME
+gamepadtest \- list input devices or test gamepad controls
+.SH SYNOPSIS
+.B gamepadtest
+.RB [ \-l | \-s ]
+.SH DESCRIPTION
+Without an option,
+.B gamepadtest
+finds the PIE Gamepad and Keys devices and asks for each control in turn.
+It tests the labelled A, B, X and Y buttons, the d-pad, shoulders,
+stick buttons, Start, Select, MODE, volume buttons and both sticks.
+Each press or movement must arrive within ten seconds.
+A release or return to centre must follow within another ten seconds.
+The test checks the event code, value and source device.
+A wrong control or a dropped event fails that step.
+Movement on the other axis of the stick under test is ignored.
+Before each step, the test waits up to ten seconds for every control to be
+released and both sticks to be centred, and asks for that while it waits.
+The step then goes ahead.
+.PP
+Stick movement must reach half of the reported range.
+A return to centre must be within 4096 of zero.
+The result table is printed after the guided test.
+The program works on a serial or ssh terminal.
+It grabs the gamepad during the test to suppress console mappings.
+.SH OPTIONS
+.TP
+.B \-l
+List evdev devices with names, bus and device IDs, event types,
+key codes and absolute-axis ranges, flat and fuzz values.
+.TP
+.B \-s
+Test only the sticks.
+.SH EXIT STATUS
+Zero means that every requested check passed.
+One means a failure or an unavailable device.
+Two means an invalid option.
+.SH SEE ALSO
+.BR joycal (1)

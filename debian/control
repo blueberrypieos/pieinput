@@ -1,0 +1,22 @@
+Source: pieinput
+Section: kernel
+Priority: optional
+Maintainer: Maxwell <maxwell@blueberrypieos.com>
+Build-Depends: pietoolchain-host (>= 0.3.2), pietoolchain-sdk (>= 0.3.1),
+ blueberry-pie-os-kernel-dev (>= 12377.121.6+pie13)
+Standards-Version: 4.7.3
+Homepage: https://github.com/blueberrypieos/pieinput
+Vcs-Git: https://github.com/blueberrypieos/pieinput.git
+Vcs-Browser: https://github.com/blueberrypieos/pieinput
+Rules-Requires-Root: no
+
+Package: pieinput
+Architecture: darwin-arm64
+Depends: base-files (>= 10), blueberry-pie-os-init (>= 8),
+ blueberry-pie-os-kernel (>= 12377.121.6+pie14), kext-tools (>= 2),
+ pieboot (>= 0.1.1), libsystem
+Description: GPIO buttons and analogue sticks as input devices
+ pieinput.kext combines device-tree buttons and joystick axes into evdev
+ gamepad and key devices. It supports GPIO keys and RK3566 SARADC controls.
+ gamepadtest guides control checks. joycal calibrates the sticks and saves
+ their settings.
