@@ -8,14 +8,15 @@
 #include <pie/rockchip.h>
 #include "PieInput.h"
 
-OSDefineMetaClassAndStructors(PieInputSARADC, IOService);
+OSDefineMetaClassAndAbstractStructors(PieInputADC, IOService);
+OSDefineMetaClassAndStructors(PieInputSARADC, PieInputADC);
 
 enum {
 	ADC_DATA = 0, ADC_CONTROL = 8, ADC_DELAY = 12,
 	ADC_POWER = 1U << 3, ADC_INTERRUPT_ENABLE = 1U << 5, ADC_COMPLETE = 1U << 6,
 	CRU_GATES = 0x368, CRU_ADC_GATES = (1U << 8) | (1U << 7),
 	CRU_RESET = 0x460, CRU_ADC_RESET = 1U,
-	ADC_TIMEOUT_US = 100, ADC_START_DELAY = 8
+	ADC_FIRST_US = 5, ADC_RETRY_US = 5, ADC_TIMEOUT_US = 100, ADC_START_DELAY = 8
 };
 
 uint32_t
@@ -68,14 +69,14 @@ PieInputSARADC::start(IOService *provider)
 	return true;
 }
 
-PieInputSARADC *
-PieInputSARADC::copyController(uint32_t handle)
+PieInputADC *
+PieInputADC::copyController(uint32_t handle)
 {
 	const OSSymbol *key = OSSymbol::withCStringNoCopy(PI_ADC_HANDLE);
 	OSNumber *number = OSNumber::withNumber(handle, 32);
 	OSDictionary *match = key != NULL && number != NULL ? IOService::propertyMatching(key, number) : NULL;
 	IOService *found = match != NULL ? IOService::waitForMatchingService(match, kPieGPIOWaitNs) : NULL;
-	PieInputSARADC *adc = OSDynamicCast(PieInputSARADC, found);
+	PieInputADC *adc = OSDynamicCast(PieInputADC, found);
 	if (adc == NULL) { OSSafeReleaseNULL(found); }
 	OSSafeReleaseNULL(match);
 	OSSafeReleaseNULL(number);
@@ -84,39 +85,105 @@ PieInputSARADC::copyController(uint32_t handle)
 }
 
 IOReturn
-PieInputSARADC::convert(uint32_t channel, int32_t *raw)
+PieInputADC::convert(uint32_t channel, int32_t *raw)
 {
-	if (channel >= 6 || raw == NULL || fLock == NULL) { return kIOReturnBadArgument; }
-	IOLockLock(fLock);
-	if (!fPowered) { IOLockUnlock(fLock); return kIOReturnNotReady; }
-	writeReg(ADC_CONTROL, 0);
-	uint64_t start = mach_absolute_time(), deadline = start + PieInputInterval(ADC_TIMEOUT_US);
-	writeReg(ADC_CONTROL, channel | ADC_POWER | ADC_INTERRUPT_ENABLE);
-	bool done = false;
-	for (;;) {
-		uint64_t now = mach_absolute_time();
-		if (now >= deadline) { break; }
-		if (readReg(ADC_CONTROL) & ADC_COMPLETE) { done = true; break; }
-		IODelay(1);
+	Timing limits = timing();
+	IOReturn result = kIOReturnBusy;
+	for (unsigned tries = 0; tries < 50 && (result = begin(channel)) == kIOReturnBusy; tries++) { IOSleep(1); }
+	if (result != kIOReturnSuccess) { return result; }
+	uint64_t deadline = mach_absolute_time() + PieInputInterval(limits.timeoutUs);
+	IODelay(limits.firstUs);
+	while ((result = finish(raw)) == kIOReturnNotReady) {
+		if (mach_absolute_time() >= deadline) {
+			result = finish(raw);
+			if (result == kIOReturnNotReady) { cancel(true); result = kIOReturnTimeout; }
+			break;
+		}
+		IODelay(limits.retryUs);
 	}
-	if (!done) { done = (readReg(ADC_CONTROL) & ADC_COMPLETE) != 0; }
-	uint64_t elapsed = PieInputNanoseconds(mach_absolute_time() - start);
-	if (done) {
-		*raw = (int32_t)(readReg(ADC_DATA) & 1023);
-		if (elapsed > fMaxNs) { fMaxNs = elapsed; }
-	} else { fTimeouts++; }
-	writeReg(ADC_CONTROL, 0);
-	IOLockUnlock(fLock);
-	return done ? kIOReturnSuccess : kIOReturnTimeout;
+	return result;
 }
 
 void
-PieInputSARADC::statistics(uint64_t *timeouts, uint64_t *maximum)
+PieInputADC::finished(bool converted, bool timedOut)
 {
+	if (converted) {
+		uint64_t ns = PieInputNanoseconds(mach_absolute_time() - fBegan);
+		if (ns > fMaxNs) { fMaxNs = ns; }
+		if (fMinNs == 0 || ns < fMinNs) { fMinNs = ns; }
+	}
+	if (timedOut) { fTimeouts++; }
+	fBusy = false;
+}
+
+void
+PieInputADC::statistics(uint64_t *timeouts, uint64_t *maximum, uint64_t *minimum)
+{
+	*timeouts = *maximum = *minimum = 0;
+	if (fLock == NULL) { return; }
 	IOLockLock(fLock);
 	*timeouts = fTimeouts;
 	*maximum = fMaxNs;
+	*minimum = fMinNs;
 	IOLockUnlock(fLock);
+}
+
+IOReturn
+PieInputSARADC::begin(uint32_t channel)
+{
+	if (channel >= 6 || fLock == NULL) { return kIOReturnBadArgument; }
+	IOLockLock(fLock);
+	IOReturn result = fBusy ? kIOReturnBusy : !fPowered ? kIOReturnOffline : kIOReturnSuccess;
+	if (result == kIOReturnSuccess) {
+		writeReg(ADC_CONTROL, 0);
+		fBusy = true;
+		fBegan = mach_absolute_time();
+		writeReg(ADC_CONTROL, channel | ADC_POWER | ADC_INTERRUPT_ENABLE);
+	}
+	IOLockUnlock(fLock);
+	return result;
+}
+
+IOReturn
+PieInputSARADC::finish(int32_t *raw)
+{
+	if (raw == NULL || fLock == NULL) { return kIOReturnBadArgument; }
+	IOLockLock(fLock);
+	IOReturn result = kIOReturnSuccess;
+	if (!fBusy) { result = kIOReturnNotOpen; }
+	else if (!fPowered) { result = kIOReturnOffline; finished(false, false); }
+	else if ((readReg(ADC_CONTROL) & ADC_COMPLETE) == 0) { result = kIOReturnNotReady; }
+	else {
+		*raw = (int32_t)(readReg(ADC_DATA) & 1023);
+		idle();
+		finished(true, false);
+	}
+	IOLockUnlock(fLock);
+	return result;
+}
+
+void
+PieInputSARADC::cancel(bool timedOut)
+{
+	if (fLock == NULL) { return; }
+	IOLockLock(fLock);
+	if (fBusy) {
+		if (fPowered) { idle(); }
+		finished(false, timedOut);
+	}
+	IOLockUnlock(fLock);
+}
+
+PieInputADC::Timing
+PieInputSARADC::timing(void)
+{
+	return { ADC_FIRST_US, ADC_RETRY_US, ADC_TIMEOUT_US };
+}
+
+void
+PieInputSARADC::idle(void)
+{
+	writeReg(ADC_CONTROL, 0);
 }
 
 void

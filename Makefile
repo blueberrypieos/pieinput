@@ -21,7 +21,7 @@ SDKDIR := $(O)/sdk
 TOOL_FLAGS = $(CFLAGS) -isysroot $(SDKDIR) -std=gnu11 -Wall -Wextra -Werror
 TOOLS := gamepadtest joycal
 HEADERS := $(wildcard core/*.h) tools/common.h
-KEXT_SOURCES := PieInput.cpp PieInputTree.cpp PieInputSARADC.cpp
+KEXT_SOURCES := PieInput.cpp PieInputTree.cpp PieInputSARADC.cpp PieInputGPADC.cpp
 KEXT_WARNINGS := -Wall -Wextra -Werror -Wno-inconsistent-missing-override -Wno-unused-parameter
 
 all: tools kext
@@ -49,7 +49,7 @@ $(addprefix $(O)/tools/,$(TOOLS)): $(O)/tools/%: $(O)/tools/%.o $(O)/tools/commo
 kext: | $(SDKDIR)/.stamp
 	$(MAKE) -C kext -f $(PIETOOLCHAIN)/toolchain/kernel/kext.mk KEXT=pieinput \
 		KEXT_SOURCES='$(KEXT_SOURCES)' KEXT_START=pieinput_start KEXT_STOP=pieinput_stop \
-		KEXT_SOCS='bcm2711 bcm2712 rk3566' KEXT_OBJ=$(O)/kext KEXT_SDK=$(SDKDIR) \
+		KEXT_SOCS='bcm2711 bcm2712 rk3566 h700' KEXT_OBJ=$(O)/kext KEXT_SDK=$(SDKDIR) \
 		KEXT_SYSTEM_DIR=$(KERNEL_DEV)/usr/lib/blueberry-pie-os/kernel \
 		KEXT_LDFLAGS='-Wl,-oso_prefix,$(CURDIR)/' KEXT_CXXFLAGS='$(KEXT_WARNINGS)' all
 

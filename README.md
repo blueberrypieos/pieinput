@@ -1,13 +1,13 @@
 # pieinput
 
 pieinput.kext turns device-tree buttons and analogue sticks into evdev input
-devices for PIE. It matches gpio-keys, adc-keys, adc-joystick and
-rockchip,rk3568-saradc. GPIO access uses piegpio.
+devices for PIE. It matches gpio-keys, adc-keys, adc-joystick,
+rockchip,rk3568-saradc and allwinner,sun50i-h616-gpadc. GPIO access uses piegpio.
 
 ## Build and install
 
-Use pietoolchain and a kernel-dev package with the evdev and Rockchip exports.
-The build checks the kext against the BCM2711, BCM2712 and RK3566 kernels.
+Use pietoolchain and a kernel-dev package with evdev, Rockchip and sunxi exports.
+The build checks the kext against the BCM2711, BCM2712, RK3566 and H700 kernels.
 
 ```
 make PIETOOLCHAIN=/usr/lib/pietoolchain KERNEL_DEV=kdev O=out
@@ -52,6 +52,14 @@ channel is selected at a time.
 Button and mux controllers are resolved at start and retained until stop.
 Sampling and debounce use those controllers directly. Mux lines are written
 only when their physical values change.
+Where the controller gives writers for held outputs (kPieGPIOGetWriter),
+the mux lines of an axis on one bank are set with one masked write. Otherwise
+each changed line is one kPieGPIOSetOutput call.
+Two-cell GPIO providers use line and flags. Three-cell providers use bank,
+line and flags. The kernel resolves the shared provider handle to its bank.
+On the RG40XX H, joystick pinctrl owns PI0. The driver drives it high before
+sampling. An explicit pinctrl output-low or output-high overrides that default.
+The active-low mux select lines are PI1 and PI2.
 
 ## Calibration and timing
 
@@ -60,6 +68,9 @@ Axes report -32768 through 32767 in their DT direction, unless
 The centre is captured at start. A sample outside the middle third of the
 DT range falls back to its midpoint. Axis slots follow DT channel indices.
 For the RG353V, slots 0 through 3 are X, RX, Y and RY.
+For the RG40XX H, they are X, Y, RX and RY. Its GPADC supplies twelve-bit
+raw values from 0 through 4095. The DT endpoint 4096 is kept for scaling.
+RK3566 axes retain their ten-bit limit of 1023.
 
 | Sysctl | Access | Meaning |
 | --- | --- | --- |
@@ -73,7 +84,12 @@ For the RG353V, slots 0 through 3 are X, RX, Y and RY.
 | `hw.pieinput.raw` | read | Array of signed 32-bit raw axis values |
 | `hw.pieinput.adc_timeouts` | read | Conversion timeouts |
 | `hw.pieinput.adc_max_ns` | read | Longest successful conversion observation |
-| `hw.pieinput.cycle_max_ns` | read | Longest complete poll callback |
+| `hw.pieinput.adc_min_ns` | read | Shortest successful conversion observation |
+| `hw.pieinput.cycle_max_ns` | read | Longest sampling cycle, first mux to report |
+| `hw.pieinput.step_max_ns` | read | Longest single sampling step on the work loop |
+| `hw.pieinput.overruns` | read | Cycles cut at the end of their period |
+| `hw.pieinput.conversions` | read | Successful polled conversions |
+| `hw.pieinput.checks` | read | Completion checks for polled conversions |
 
 Flat and fuzz are computed once from the DT range. Calibration changes
 only the raw mapping. Writing `invert` swaps the endpoints in one step and
@@ -83,12 +99,32 @@ It is 100 microseconds on the RG353V. With several contributing muxes, the
 default is their largest delay. The sysctl overrides the shared poll delay.
 Initial centre capture uses each mux's own DT delay.
 
+Sampling never waits on the CPU. While the gamepad is open, a cycle starts
+every 4 ms. ADC keys alone are sampled every 50 ms. Each axis in turn sets
+its mux, waits the settle time on a timer, starts a conversion and checks
+for completion on a timer. ADC keys follow the axes without a settle time.
+Each step runs for a few microseconds on the work loop. A cycle that is
+still running at the end of its period reports the values it has. It counts
+as an overrun, and the next cycle starts with the first axis it missed.
+A conversion still running at its deadline is cancelled and the cycle goes
+on with the next axis. Closing the gamepad or stopping the driver cancels a
+running conversion. Initial centre capture at start converts while waiting.
+
 The SARADC clock is inferred to be the 24 MHz oscillator. The CRU exposes
 its gates and reset, without a documented divider. Each conversion has a
-100-microsecond deadline. Timing counters support hardware verification.
-Completion is checked once more after that deadline to allow for preemption.
+100-microsecond deadline. Completion is first checked after 5 microseconds,
+then every 5 microseconds. Timing counters support hardware verification.
+Completion is checked once more at the deadline to allow for preemption.
 Stopping a converter powers it down and leaves its clocks enabled. It stops
 the input group only when a started input node uses that converter.
+
+The H616 GPADC uses channel zero in single conversion mode with automatic
+calibration. Its bus gate and reset are controlled through the kernel's
+sunxi interface. Each conversion clears stale status and starts the ADC.
+Completion is first checked after 30 microseconds, then every 20
+microseconds, up to 2 ms. Conversion is powered down afterwards. The sample
+rate register keeps its reset value, which the start message prints. The
+same timing counters cover both converters.
 
 ## Tools
 
@@ -109,6 +145,10 @@ Without that file, it applies the board default
 A board default holds only `axisN.invert=0` or `axisN.invert=1` lines, so each
 unit keeps the centre captured at start. The RG353V default inverts both Y
 axes, so up reports negative values on both sticks.
+The RG40XX H default keeps all four DT directions. Its names, physical
+button layout and axis codes come from the DT. A is east, B south, X north
+and Y west. Check direction on the device before saving calibration.
+If an axis is reversed, set its invert sysctl before running joycal.
 If neither file exists, or the board has no `hw.target`, it exits
 successfully without output.
 If there are no axes, it reports that calibration was skipped and exits
@@ -131,6 +171,8 @@ make check DTB=board.dtb
 The FDT reader and native property view share the kernel's parsing logic.
 Tests compare all RG353V controls, mux routes, pinctrl, ADC properties,
 calibration, hysteresis, debounce races, console mapping and config parsing.
+The RG40XX H DTB adds three-cell GPIOs, both mux lines, the PI0 output,
+GPADC properties and twelve-bit calibration. Run the command once per DTB.
 Reordered DT children must retain axis slot order.
 The startup check runs joycal with simulated sysctls and time. It checks
 missing files, no axes, delayed registration, the sixty-second deadline, interrupted

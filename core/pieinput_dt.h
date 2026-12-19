@@ -32,7 +32,8 @@ enum pi_dt_error {
 
 struct pi_gpio_button {
 	uint32_t code, debounce_ms;
-	uint8_t cells[12];
+	uint8_t cells[16];
+	unsigned cell_bytes;
 };
 
 struct pi_gpio_keys {
@@ -49,8 +50,9 @@ struct pi_adc_keys {
 
 struct pi_adc_route {
 	uint32_t adc, channel, mux_channel;
-	uint8_t mux_cells[24];
-	uint32_t settle_us, reference_uv;
+	uint8_t mux_cells[32];
+	unsigned mux_bytes[2];
+	uint32_t settle_us, reference_uv, raw_max;
 	pi_node mux_node, gpio_mux_node;
 };
 
@@ -62,11 +64,19 @@ struct pi_axis_spec {
 struct pi_joystick {
 	unsigned count;
 	struct pi_axis_spec axes[PI_MAX_AXES];
+	unsigned output_count;
+	struct { uint8_t cells[16]; uint32_t value; } outputs[PI_MAX_AXES];
 };
 
 struct pi_saradc {
 	uint32_t phandle, reference_uv, interrupt_id;
 	uint32_t clock_provider[2], clock_id[2], reset_provider, reset_id;
+	uint64_t address, size;
+};
+
+struct pi_gpadc {
+	uint32_t phandle, reference_uv, interrupt_id;
+	uint32_t clock_provider, clock_id, reset_provider, reset_id;
 	uint64_t address, size;
 };
 
@@ -169,15 +179,29 @@ pi_axis_index(const struct pi_dt *dt, pi_node n, uint32_t *value)
 	return 1;
 }
 
+static inline unsigned
+pi_gpio_bytes(const struct pi_dt *dt, const uint8_t *cells, size_t length)
+{
+	uint32_t count;
+	if (cells == NULL || length < 4) { return 0; }
+	pi_node provider = dt->find(dt->context, pi_be32(cells));
+	return provider != 0 && pi_cell(dt, provider, "#gpio-cells", &count) &&
+	    (count == 2 || count == 3) ? 4 * (count + 1) : 0;
+}
+
 static inline int
-pi_gpio_spec(const struct pi_dt *dt, const uint8_t *cells)
+pi_gpio_spec(const struct pi_dt *dt, const uint8_t *cells, size_t length)
 {
 	uint32_t count, lines;
+	if (cells == NULL || length < 4) { return PI_DT_PROPERTY; }
 	pi_node provider = dt->find(dt->context, pi_be32(cells));
 	if (provider == 0 || !pi_enabled(dt, provider) ||
-	    !pi_cell(dt, provider, "#gpio-cells", &count) || count != 2) { return PI_DT_PROVIDER; }
-	if ((pi_be32(cells + 8) & ~1U) != 0 || pi_be32(cells + 4) >= 1024) { return PI_DT_RANGE; }
-	if (pi_cell(dt, provider, "ngpios", &lines) && pi_be32(cells + 4) >= lines) { return PI_DT_RANGE; }
+	    !pi_cell(dt, provider, "#gpio-cells", &count) || (count != 2 && count != 3)) { return PI_DT_PROVIDER; }
+	if (length != 4 * (count + 1)) { return PI_DT_PROPERTY; }
+	uint32_t line = pi_be32(cells + 4 * (count - 1));
+	if ((pi_be32(cells + 4 * count) & ~1U) != 0 || line >= (count == 2 ? 1024U : 32U) ||
+	    (count == 3 && pi_be32(cells + 4) >= 32)) { return PI_DT_RANGE; }
+	if (pi_cell(dt, provider, "ngpios", &lines) && line >= lines) { return PI_DT_RANGE; }
 	return PI_DT_OK;
 }
 
@@ -213,19 +237,21 @@ pi_parse_gpio_keys(const struct pi_dt *dt, pi_node n, struct pi_gpio_keys *out)
 		if (out->count == PI_MAX_NODE_BUTTONS) { return PI_DT_CAPACITY; }
 		struct pi_gpio_button *b = &out->buttons[out->count];
 		const uint8_t *p = pi_property(dt, child, "gpios", &len);
-		if (p == NULL || len != 12 || !pi_cell(dt, child, "linux,code", &b->code)) {
+		if (p == NULL || (len != 12 && len != 16) || !pi_cell(dt, child, "linux,code", &b->code)) {
 			return PI_DT_PROPERTY;
 		}
 		if (b->code == 0 || b->code > 0x2ff) { return PI_DT_RANGE; }
-		int error = pi_gpio_spec(dt, p);
+		int error = pi_gpio_spec(dt, p, len);
 		if (error != 0) { return error; }
-		memcpy(b->cells, p, 12);
+		b->cell_bytes = (unsigned)len;
+		memcpy(b->cells, p, len);
 		b->debounce_ms = fallback;
 		if (pi_property(dt, child, "debounce-interval", &len) != NULL &&
 		    !pi_cell(dt, child, "debounce-interval", &b->debounce_ms)) { return PI_DT_PROPERTY; }
 		if (b->debounce_ms > 1000) { return PI_DT_RANGE; }
 		for (unsigned j = 0; j < out->count; j++) {
-			if (out->buttons[j].code == b->code || memcmp(out->buttons[j].cells, b->cells, 8) == 0) {
+			if (out->buttons[j].code == b->code || (out->buttons[j].cell_bytes == b->cell_bytes &&
+			    memcmp(out->buttons[j].cells, b->cells, b->cell_bytes - 4) == 0)) {
 				return PI_DT_DUPLICATE;
 			}
 		}
@@ -238,6 +264,10 @@ static inline int
 pi_adc_reference(const struct pi_dt *dt, pi_node adc, uint32_t *value)
 {
 	uint32_t supply, low, high;
+	if (pi_compatible(dt, adc, "allwinner,sun50i-h616-gpadc") && pi_enabled(dt, adc)) {
+		*value = 1800000;
+		return PI_DT_OK;
+	}
 	if (!pi_compatible(dt, adc, "rockchip,rk3568-saradc") || !pi_enabled(dt, adc) ||
 	    !pi_cell(dt, adc, "vref-supply", &supply)) { return PI_DT_PROVIDER; }
 	pi_node n = dt->find(dt->context, supply);
@@ -273,6 +303,7 @@ pi_parse_adc_keys(const struct pi_dt *dt, pi_node n, struct pi_adc_keys *out)
 	if (pins != 0) { return pins; }
 	int error = pi_adc_pair(dt, n, &out->adc, &out->channel);
 	if (error != 0) { return error; }
+	if (!pi_compatible(dt, dt->find(dt->context, out->adc), "rockchip,rk3568-saradc")) { return PI_DT_PROVIDER; }
 	if (out->channel >= 6 || !pi_cell(dt, n, "keyup-threshold-microvolt", &out->release_uv)) {
 		return PI_DT_PROPERTY;
 	}
@@ -319,7 +350,11 @@ pi_parse_route(const struct pi_dt *dt, uint32_t handle, uint32_t channel, struct
 	out->mux_channel = channel;
 	int error = pi_adc_pair(dt, mux, &out->adc, &out->channel);
 	if (error != 0 || out->channel >= 6) { return error != 0 ? error : PI_DT_RANGE; }
-	error = pi_adc_reference(dt, dt->find(dt->context, out->adc), &out->reference_uv);
+	pi_node adc = dt->find(dt->context, out->adc);
+	int gpadc = pi_compatible(dt, adc, "allwinner,sun50i-h616-gpadc");
+	if (gpadc && out->channel != 0) { return PI_DT_RANGE; }
+	out->raw_max = gpadc ? 4096 : 1023;
+	error = pi_adc_reference(dt, adc, &out->reference_uv);
 	if (error != 0) { return error; }
 	size_t len;
 	const uint8_t *p = pi_property(dt, mux, "mux-controls", &len);
@@ -333,12 +368,19 @@ pi_parse_route(const struct pi_dt *dt, uint32_t handle, uint32_t channel, struct
 	if (error == 0) { error = pi_validate_pinctrl(dt, gm); }
 	if (error != 0) { return error; }
 	p = pi_property(dt, gm, "mux-gpios", &len);
-	if (p == NULL || len != 24) { return PI_DT_PROPERTY; }
-	error = pi_gpio_spec(dt, p);
-	if (error == 0) { error = pi_gpio_spec(dt, p + 12); }
+	if (p == NULL || len < 24 || len > sizeof(out->mux_cells)) { return PI_DT_PROPERTY; }
+	out->mux_bytes[0] = pi_gpio_bytes(dt, p, len);
+	if (out->mux_bytes[0] == 0) { return PI_DT_PROVIDER; }
+	if (out->mux_bytes[0] > len) { return PI_DT_PROPERTY; }
+	out->mux_bytes[1] = pi_gpio_bytes(dt, p + out->mux_bytes[0], len - out->mux_bytes[0]);
+	if (out->mux_bytes[1] == 0) { return PI_DT_PROVIDER; }
+	if (out->mux_bytes[0] + out->mux_bytes[1] != len) { return PI_DT_PROPERTY; }
+	error = pi_gpio_spec(dt, p, out->mux_bytes[0]);
+	if (error == 0) { error = pi_gpio_spec(dt, p + out->mux_bytes[0], out->mux_bytes[1]); }
 	if (error != 0) { return error; }
-	if (memcmp(p, p + 12, 8) == 0) { return PI_DT_DUPLICATE; }
-	memcpy(out->mux_cells, p, 24);
+	if (out->mux_bytes[0] == out->mux_bytes[1] &&
+	    memcmp(p, p + out->mux_bytes[0], out->mux_bytes[0] - 4) == 0) { return PI_DT_DUPLICATE; }
+	memcpy(out->mux_cells, p, len);
 	out->settle_us = 50;
 	if (pi_property(dt, mux, "settle-time-us", &len) != NULL &&
 	    !pi_cell(dt, mux, "settle-time-us", &out->settle_us)) { return PI_DT_PROPERTY; }
@@ -347,10 +389,62 @@ pi_parse_route(const struct pi_dt *dt, uint32_t handle, uint32_t channel, struct
 }
 
 static inline int
+pi_parse_joystick_outputs(const struct pi_dt *dt, pi_node n, struct pi_joystick *out)
+{
+	size_t length;
+	const uint8_t *list = pi_property(dt, n, "pinctrl-0", &length);
+	for (size_t i = 0; list != NULL && i < length; i += 4) {
+		pi_node config = dt->find(dt->context, pi_be32(list + i));
+		pi_node provider = dt->parent(dt->context, config);
+		uint32_t cells, handle;
+		if ((!pi_compatible(dt, provider, "allwinner,sun50i-h616-pinctrl") &&
+		    !pi_compatible(dt, provider, "allwinner,sun50i-h616-r-pinctrl")) ||
+		    !pi_cell(dt, provider, "#gpio-cells", &cells) || cells != 3) { continue; }
+		size_t len;
+		const uint8_t *function = pi_property(dt, config, "function", &len);
+		if (function == NULL || len != 9 || memcmp(function, "gpio_out", 9) != 0) { continue; }
+		if (!pi_phandle(dt, provider, &handle)) { return PI_DT_PROVIDER; }
+		int high = pi_property(dt, config, "output-high", &len) != NULL;
+		if (high && len != 0) { return PI_DT_PROPERTY; }
+		int low = pi_property(dt, config, "output-low", &len) != NULL;
+		if (low && len != 0) { return PI_DT_PROPERTY; }
+		if (high && low) { return PI_DT_PROPERTY; }
+		const uint8_t *names = pi_property(dt, config, "pins", &len);
+		if (names == NULL || len == 0) { return PI_DT_PROPERTY; }
+		for (size_t at = 0; at < len;) {
+			size_t end = at;
+			while (end < len && names[end] != 0) { end++; }
+			if (end == len || end - at < 3 || end - at > 4 || names[at] != 'P' ||
+			    names[at + 1] < 'A' || names[at + 1] > 'L') { return PI_DT_PROPERTY; }
+			uint32_t bank = names[at + 1] - 'A', pin = 0;
+			for (size_t d = at + 2; d < end; d++) {
+				if (names[d] < '0' || names[d] > '9') { return PI_DT_PROPERTY; }
+				pin = pin * 10 + names[d] - '0';
+			}
+			if (pi_compatible(dt, provider, "allwinner,sun50i-h616-r-pinctrl")) {
+				if (bank != 11) { return PI_DT_RANGE; }
+				bank = 0;
+			} else if (bank > 8) { return PI_DT_RANGE; }
+			if (pin >= 32) { return PI_DT_RANGE; }
+			if (out->output_count == PI_MAX_AXES) { return PI_DT_CAPACITY; }
+			uint8_t *dest = out->outputs[out->output_count].cells;
+			for (unsigned b = 0; b < 4; b++) { dest[b] = (uint8_t)(handle >> (24 - 8 * b)); }
+			dest[7] = (uint8_t)bank;
+			dest[11] = (uint8_t)pin;
+			out->outputs[out->output_count++].value = low ? 0 : 1;
+			at = end + 1;
+		}
+	}
+	return PI_DT_OK;
+}
+
+static inline int
 pi_parse_joystick(const struct pi_dt *dt, pi_node n, struct pi_joystick *out)
 {
 	memset(out, 0, sizeof(*out));
 	int pins = pi_validate_pinctrl(dt, n);
+	if (pins != 0) { return pins; }
+	pins = pi_parse_joystick_outputs(dt, n, out);
 	if (pins != 0) { return pins; }
 	size_t len;
 	const uint8_t *channels = pi_property(dt, n, "io-channels", &len);
@@ -378,7 +472,7 @@ pi_parse_joystick(const struct pi_dt *dt, pi_node n, struct pi_joystick *out)
 		if (pi_property(dt, child, "abs-fuzz", &len) != NULL &&
 		    !pi_cell(dt, child, "abs-fuzz", &out->axes[a].fuzz)) { return PI_DT_PROPERTY; }
 		uint32_t min = out->axes[a].min, max = out->axes[a].max, span = min > max ? min - max : max - min;
-		if (min > 1023 || max > 1023 || span < 3 || out->axes[a].flat >= span || out->axes[a].fuzz >= span) {
+		if (span < 3 || out->axes[a].flat >= span || out->axes[a].fuzz >= span) {
 			return PI_DT_RANGE;
 		}
 		for (unsigned j = 0; j < a; j++) {
@@ -387,6 +481,7 @@ pi_parse_joystick(const struct pi_dt *dt, pi_node n, struct pi_joystick *out)
 		int error = pi_parse_route(dt, pi_be32(channels + index * 8), pi_be32(channels + index * 8 + 4),
 		    &out->axes[a].route);
 		if (error != 0) { return error; }
+		if (min > out->axes[a].route.raw_max || max > out->axes[a].route.raw_max) { return PI_DT_RANGE; }
 		out->count++;
 	}
 	if (out->count != count) { return PI_DT_PROPERTY; }
@@ -400,9 +495,49 @@ pi_parse_joystick(const struct pi_dt *dt, pi_node n, struct pi_joystick *out)
 }
 
 static inline int
+pi_parse_gpadc(const struct pi_dt *dt, pi_node n, struct pi_gpadc *out)
+{
+	memset(out, 0, sizeof(*out));
+	uint32_t cells;
+	if (!pi_compatible(dt, n, "allwinner,sun50i-h616-gpadc") || !pi_enabled(dt, n) ||
+	    !pi_cell(dt, n, "#io-channel-cells", &cells) || cells != 1) { return PI_DT_PROVIDER; }
+	int error = pi_validate_pinctrl(dt, n);
+	if (error != 0) { return error; }
+	error = pi_adc_reference(dt, n, &out->reference_uv);
+	if (error != 0) { return error; }
+	if (!pi_phandle(dt, n, &out->phandle)) { return PI_DT_PROPERTY; }
+	size_t len;
+	const uint8_t *p = pi_property(dt, n, "reg", &len);
+	if (p == NULL || len != (dt->native ? 16U : 8U)) { return PI_DT_PROPERTY; }
+	out->address = dt->native ? pi_le64(p) : pi_be32(p);
+	out->size = dt->native ? pi_le64(p + 8) : pi_be32(p + 4);
+	if (out->size < 0x84) { return PI_DT_RANGE; }
+	p = pi_property(dt, n, "clocks", &len);
+	if (p == NULL || len != 8) { return PI_DT_PROPERTY; }
+	out->clock_provider = pi_be32(p);
+	out->clock_id = pi_be32(p + 4);
+	pi_node provider = dt->find(dt->context, out->clock_provider);
+	if (!pi_compatible(dt, provider, "allwinner,sun50i-h616-ccu") || !pi_enabled(dt, provider) ||
+	    !pi_cell(dt, provider, "#clock-cells", &cells) || cells != 1) { return PI_DT_PROVIDER; }
+	p = pi_property(dt, n, "resets", &len);
+	if (p == NULL || len != 8) { return PI_DT_PROPERTY; }
+	out->reset_provider = pi_be32(p);
+	out->reset_id = pi_be32(p + 4);
+	provider = dt->find(dt->context, out->reset_provider);
+	if (out->reset_provider != out->clock_provider ||
+	    !pi_cell(dt, provider, "#reset-cells", &cells) || cells != 1) { return PI_DT_PROVIDER; }
+	p = pi_property(dt, n, "interrupts", &len);
+	if (p == NULL || len != (dt->native ? 4U : 12U)) { return PI_DT_PROPERTY; }
+	if (!dt->native && (pi_be32(p) != 0 || pi_be32(p + 8) != 4)) { return PI_DT_RANGE; }
+	out->interrupt_id = dt->native ? pi_le32(p) : pi_be32(p + 4) + 32;
+	return PI_DT_OK;
+}
+
+static inline int
 pi_parse_saradc(const struct pi_dt *dt, pi_node n, struct pi_saradc *out)
 {
 	memset(out, 0, sizeof(*out));
+	if (!pi_compatible(dt, n, "rockchip,rk3568-saradc")) { return PI_DT_PROVIDER; }
 	int pins = pi_validate_pinctrl(dt, n);
 	if (pins != 0) { return pins; }
 	int error = pi_adc_reference(dt, n, &out->reference_uv);

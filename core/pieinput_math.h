@@ -8,6 +8,8 @@
 
 #include <stdint.h>
 
+#define PI_RAW_MAX 4096
+
 struct pi_calibration {
 	int32_t min, center, max;
 };
@@ -29,7 +31,7 @@ pi_high(int32_t a, int32_t b)
 static inline int
 pi_calibration_valid(const struct pi_calibration *c)
 {
-	return c->min >= 0 && c->min <= 1023 && c->max >= 0 && c->max <= 1023 &&
+	return c->min >= 0 && c->min <= PI_RAW_MAX && c->max >= 0 && c->max <= PI_RAW_MAX &&
 	    c->center > pi_low(c->min, c->max) && c->center < pi_high(c->min, c->max);
 }
 
@@ -40,8 +42,10 @@ pi_program_axis(const struct pi_calibration *current, const struct pi_calibratio
 	if (!pi_calibration_valid(current) || !pi_calibration_valid(next) ||
 	    (current->min < current->max) != (next->min < next->max)) { return -1; }
 	int inverse = next->min > next->max, error;
-	if ((error = write_value(context, PI_CAL_MIN, inverse ? 1023 : 0)) != 0 ||
-	    (error = write_value(context, PI_CAL_MAX, inverse ? 0 : 1023)) != 0 ||
+	int32_t limit = pi_high(pi_high(current->min, current->max), pi_high(next->min, next->max));
+	if (limit < 1023) { limit = 1023; }
+	if ((error = write_value(context, PI_CAL_MIN, inverse ? limit : 0)) != 0 ||
+	    (error = write_value(context, PI_CAL_MAX, inverse ? 0 : limit)) != 0 ||
 	    (error = write_value(context, PI_CAL_CENTER, next->center)) != 0 ||
 	    (error = write_value(context, PI_CAL_MIN, next->min)) != 0 ||
 	    (error = write_value(context, PI_CAL_MAX, next->max)) != 0) { return error; }

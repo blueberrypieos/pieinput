@@ -19,11 +19,13 @@
 #include "../core/pieinput_dt.h"
 #include "../core/pieinput_ids.h"
 #include "../core/pieinput_math.h"
+#include "../core/pieinput_mux.h"
+#include "../core/pieinput_sampler.h"
 #include "../core/pieinput_state.h"
 
 #define PI_TREE_NODES 2048
 #define PI_INPUT_NODES 16
-#define PI_INPUT_OIDS (7 + 6 * PI_MAX_AXES)
+#define PI_INPUT_OIDS (12 + 6 * PI_MAX_AXES)
 #define PI_ADC_HANDLE "PieInputADCHandle"
 
 uint64_t PieInputInterval(uint32_t us);
@@ -44,23 +46,64 @@ public:
 	static pi_node find(void *, uint32_t);
 };
 
-class PieInputSARADC : public IOService
+class PieInputADC : public IOService
+{
+	OSDeclareAbstractStructors(PieInputADC);
+public:
+	struct Timing { uint32_t firstUs, retryUs, timeoutUs; };
+	static PieInputADC *copyController(uint32_t);
+	virtual IOReturn begin(uint32_t channel) = 0;
+	virtual IOReturn finish(int32_t *raw) = 0;
+	virtual void cancel(bool timedOut) = 0;
+	virtual Timing timing(void) = 0;
+	IOReturn convert(uint32_t channel, int32_t *raw);
+	void statistics(uint64_t *timeouts, uint64_t *maximum, uint64_t *minimum);
+protected:
+	IOLock *fLock;
+	bool fBusy;
+	uint64_t fBegan, fTimeouts, fMaxNs, fMinNs;
+	void finished(bool converted, bool timedOut);
+};
+
+class PieInputSARADC : public PieInputADC
 {
 	OSDeclareDefaultStructors(PieInputSARADC);
 public:
 	bool start(IOService *) APPLE_KEXT_OVERRIDE;
 	void stop(IOService *) APPLE_KEXT_OVERRIDE;
 	void free(void) APPLE_KEXT_OVERRIDE;
-	static PieInputSARADC *copyController(uint32_t);
-	IOReturn convert(uint32_t channel, int32_t *raw);
-	void statistics(uint64_t *timeouts, uint64_t *maximum);
+	IOReturn begin(uint32_t channel) APPLE_KEXT_OVERRIDE;
+	IOReturn finish(int32_t *raw) APPLE_KEXT_OVERRIDE;
+	void cancel(bool timedOut) APPLE_KEXT_OVERRIDE;
+	Timing timing(void) APPLE_KEXT_OVERRIDE;
 private:
-	IOLock *fLock;
 	IOMemoryMap *fMap;
 	volatile uint32_t *fRegs;
 	bool fPowered, fResetAsserted, fPins;
 	char fConsumer[32];
-	uint64_t fTimeouts, fMaxNs;
+	void idle(void);
+	void powerDown(void);
+	uint32_t readReg(unsigned);
+	void writeReg(unsigned, uint32_t);
+};
+
+class PieInputGPADC : public PieInputADC
+{
+	OSDeclareDefaultStructors(PieInputGPADC);
+public:
+	bool start(IOService *) APPLE_KEXT_OVERRIDE;
+	void stop(IOService *) APPLE_KEXT_OVERRIDE;
+	void free(void) APPLE_KEXT_OVERRIDE;
+	IOReturn begin(uint32_t channel) APPLE_KEXT_OVERRIDE;
+	IOReturn finish(int32_t *raw) APPLE_KEXT_OVERRIDE;
+	void cancel(bool timedOut) APPLE_KEXT_OVERRIDE;
+	Timing timing(void) APPLE_KEXT_OVERRIDE;
+private:
+	IOMemoryMap *fMap;
+	volatile uint32_t *fRegs;
+	bool fPowered, fResetAsserted, fPins;
+	char fConsumer[32];
+	void idle(void);
 	void powerDown(void);
 	uint32_t readReg(unsigned);
 	void writeReg(unsigned, uint32_t);
@@ -78,16 +121,18 @@ public:
 	int control(int, struct sysctl_req *);
 	int opened(bool);
 	bool describeADC(uint32_t, struct pi_saradc *);
-	bool addADC(PieInputSARADC *);
-	void removeADC(PieInputSARADC *);
+	bool describeGPADC(uint32_t, struct pi_gpadc *);
+	bool addADC(PieInputADC *);
+	void removeADC(PieInputADC *);
 private:
 	enum Kind { GPIOKeys, ADCKeys, Joystick };
 	enum Phase { Pending, Starting, Ready, Failed, Stopped };
-	struct MuxLine {
+#ifdef kPieGPIOGetWriter
+	struct MuxWriter {
 		IOService *controller;
-		uint32_t phandle, line;
-		bool valid, value;
+		PieGPIOWriter writer;
 	};
+#endif
 	struct Node {
 		pi_node treeNode;
 		uint32_t handle;
@@ -99,11 +144,20 @@ private:
 		struct pi_adc_keys keys;
 		struct pi_joystick joy;
 		unsigned buttonBase, axisBase, buttonCount, axisCount;
-		MuxLine muxLines[2 * PI_MAX_AXES];
+		struct pi_mux_line muxLines[2 * PI_MAX_AXES];
+		IOService *muxControllers[2 * PI_MAX_AXES];
 		unsigned muxCount;
-		PieInputSARADC *keyADC;
+#ifdef kPieGPIOGetWriter
+		MuxWriter writers[2 * PI_MAX_AXES];
+		unsigned writerCount;
+#endif
+		PieInputADC *keyADC;
 		uint32_t keyThresholds[PI_MAX_NODE_BUTTONS];
 		int keyIndex;
+	};
+	struct MuxCall {
+		PieInputHub *hub;
+		Node *node;
 	};
 	struct Button {
 		PieInputHub *hub;
@@ -118,10 +172,16 @@ private:
 		unsigned node, local;
 		unsigned muxLines[2];
 		bool muxActiveLow[2];
-		PieInputSARADC *adc;
+		PieInputADC *adc;
 		struct pi_calibration calibration;
 		int32_t raw, flat, fuzz;
 		bool treeInverse;
+	};
+	struct Slot {
+		bool axis;
+		unsigned index;
+		PieInputADC *adc;
+		uint32_t channel;
 	};
 	struct Control {
 		struct sysctl_oid oid;
@@ -132,13 +192,17 @@ private:
 	Node fNodes[PI_INPUT_NODES];
 	Button fButtons[PI_MAX_BUTTONS];
 	Axis fAxes[PI_MAX_AXES];
-	PieInputSARADC *fADCs[PI_INPUT_NODES];
+	PieInputADC *fADCs[PI_INPUT_NODES];
 	unsigned fADCCount;
 	unsigned fNodeCount, fButtonCount, fAxisCount, fBindings;
 	unsigned fAxisOrder[PI_MAX_AXES], fActiveAxes;
+	struct pi_sampler fSampler;
+	Slot fSlots[PI_SAMPLER_SLOTS];
+	unsigned fAxisSlots;
 	IOWorkLoop *fLoop;
 	OSData *fContext;
 	IOCommandGate *fGate;
+	const OSSymbol *fSetOutput;
 	IOInterruptEventSource *fEdges;
 	IOTimerEventSource *fAssemblyTimer, *fPollTimer, *fDebounceTimer;
 	IOEventSource *fSources[5];
@@ -147,7 +211,7 @@ private:
 	IOSimpleLock *fEdgeLock;
 	bool fAcceptEdges, fStopping, fSealed, fOpen, fConsole;
 	bool fGamepadRegistered, fKeysRegistered, fConsoleRegistered;
-	uint64_t fAssemblyDeadline, fNextCycle, fRateStart, fRateCount, fCycleMaxNs;
+	uint64_t fAssemblyDeadline, fRateStart, fRateCount, fStepMaxNs;
 	int32_t fSettleUs, fPollHz;
 	char fModel[64];
 	struct evdev_dev *fGamepad, *fKeysDevice, *fConsoleDevice;
@@ -169,9 +233,24 @@ private:
 	void armDebounce(void);
 	void debounce(void);
 	void poll(void);
-	void sampleKeys(Node &);
+	void configureSampler(bool, uint64_t);
+	void stopSampler(void);
+	void setSettle(void);
+	IOReturn selectAxis(Axis &);
+	void setUpWriters(Node &);
+	static const struct pi_mux_ops muxOps;
+	static int muxWrite(void *, int, uint64_t, uint64_t);
+	static int muxSet(void *, unsigned, int);
 	IOReturn sampleAxis(Axis &, unsigned);
-	void adcStatistics(uint64_t *, uint64_t *);
+	void sampled(const int32_t *, uint32_t, bool);
+	void adcStatistics(uint64_t *, uint64_t *, uint64_t *);
+	static uint64_t samplerClock(void *);
+	static int samplerSelect(void *, unsigned);
+	static int samplerStart(void *, unsigned);
+	static int samplerFinish(void *, unsigned, int32_t *);
+	static void samplerCancel(void *, unsigned, int);
+	static void samplerReport(void *, const int32_t *, uint32_t, int);
+	static const struct pi_sampler_ops samplerOps;
 	static void edge(void *, uint32_t, bool);
 	static PieInputHub *fromOwner(OSObject *);
 	static void edgeAction(OSObject *, IOInterruptEventSource *, int);

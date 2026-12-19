@@ -54,7 +54,8 @@ This option does not require root.
 One setting per line, in the form
 .BR axis0.min=1023 .
 Each axis needs min, center and max.
-The values use raw ADC units from 0 to 1023.
+The values use raw ADC units. RK3566 uses 0 through 1023.
+H616 GPADC samples use 0 through 4095. Its device tree can use 4096 as an endpoint.
 An inverted axis has min greater than max.
 Unknown, duplicate or incomplete settings are rejected.
 .TP

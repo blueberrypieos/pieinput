@@ -109,7 +109,7 @@ calibrate(struct pi_calibration *c, unsigned count)
 	int fd = pi_open_device(PI_PRODUCT_GAMEPAD);
 	if (fd < 0) { return -1; }
 	int32_t low[PI_TOOL_MAX_AXES], high[PI_TOOL_MAX_AXES], raw[PI_TOOL_MAX_AXES];
-	for (unsigned i = 0; i < count; i++) { low[i] = 1023; high[i] = 0; }
+	for (unsigned i = 0; i < count; i++) { low[i] = PI_RAW_MAX; high[i] = 0; }
 	puts("Move both sticks around fully, then let go. Press Enter when done.");
 	fflush(stdout);
 	struct pollfd input = { STDIN_FILENO, POLLIN, 0 };
@@ -119,7 +119,7 @@ calibrate(struct pi_calibration *c, unsigned count)
 		if (pi_read_raw(raw, &got) < 0) { error = errno; break; }
 		if (got != count) { error = ENODEV; break; }
 		for (unsigned i = 0; i < count; i++) {
-			if (raw[i] < 0 || raw[i] > 1023) { error = ERANGE; break; }
+			if (raw[i] < 0 || raw[i] > PI_RAW_MAX) { error = ERANGE; break; }
 			if (raw[i] < low[i]) { low[i] = raw[i]; }
 			if (raw[i] > high[i]) { high[i] = raw[i]; }
 		}

@@ -39,9 +39,12 @@ static const struct sysctl_oid nodeTemplate = SYSCTL_STRUCT_INIT(_hw, OID_AUTO, 
 static const struct sysctl_oid valueTemplate = SYSCTL_STRUCT_INIT(_hw, OID_AUTO, value,
     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_NOAUTO, NULL, 0, inputControl, "I", "PIE input value");
 
-enum { CTL_SETTLE, CTL_POLL, CTL_RAW, CTL_ADC_TIMEOUTS, CTL_ADC_MAX, CTL_CYCLE_MAX, CTL_AXIS = 256 };
+enum {
+	CTL_SETTLE, CTL_POLL, CTL_RAW, CTL_ADC_TIMEOUTS, CTL_ADC_MAX, CTL_CYCLE_MAX, CTL_ADC_MIN, CTL_STEP_MAX,
+	CTL_OVERRUNS, CTL_CONVERSIONS, CTL_CHECKS, CTL_AXIS = 256
+};
 enum { AXIS_MIN, AXIS_CENTER, AXIS_MAX, AXIS_FLAT, AXIS_INVERT, AXIS_FIELDS };
-static_assert(PI_INPUT_OIDS == 7 + (1 + AXIS_FIELDS) * PI_MAX_AXES, "one root, six scalars and each axis node with its fields");
+static_assert(PI_INPUT_OIDS == 12 + (1 + AXIS_FIELDS) * PI_MAX_AXES, "one root, eleven scalars and each axis node with its fields");
 
 PieInputHub *
 PieInputHub::fromOwner(OSObject *owner)
@@ -61,7 +64,8 @@ PieInputHub::init(void)
 	PieInputHub *self = this;
 	fContext = OSData::withBytes(&self, sizeof(self));
 	fLoop = IOWorkLoop::workLoop();
-	if (fLifecycle == NULL || fEdgeLock == NULL || fContext == NULL || fLoop == NULL) { return false; }
+	fSetOutput = OSSymbol::withCStringNoCopy(kPieGPIOSetOutput);
+	if (fLifecycle == NULL || fEdgeLock == NULL || fContext == NULL || fLoop == NULL || fSetOutput == NULL) { return false; }
 	fGate = IOCommandGate::commandGate(fContext);
 	fEdges = IOInterruptEventSource::interruptEventSource(fContext, edgeAction);
 	fAssemblyTimer = IOTimerEventSource::timerEventSource(fContext, assemblyAction);
@@ -160,7 +164,14 @@ PieInputHub::describeADC(uint32_t handle, struct pi_saradc *description)
 }
 
 bool
-PieInputHub::addADC(PieInputSARADC *adc)
+PieInputHub::describeGPADC(uint32_t handle, struct pi_gpadc *description)
+{
+	pi_node n = fTree.api.find(fTree.api.context, handle);
+	return n != 0 && pi_parse_gpadc(&fTree.api, n, description) == 0;
+}
+
+bool
+PieInputHub::addADC(PieInputADC *adc)
 {
 	IOReturn result = fGate->runActionBlock(^IOReturn {
 		if (!fStopping && fADCCount < PI_INPUT_NODES) {
@@ -174,7 +185,7 @@ PieInputHub::addADC(PieInputSARADC *adc)
 }
 
 void
-PieInputHub::removeADC(PieInputSARADC *adc)
+PieInputHub::removeADC(PieInputADC *adc)
 {
 	IOLockLock(fLifecycle);
 	if (fStopping) { IOLockUnlock(fLifecycle); return; }
@@ -210,10 +221,9 @@ PieInputHub::setUp(Node &node)
 	if (node.kind == GPIOKeys) {
 		for (unsigned b = 0; b < node.gpio.count; b++) {
 			Button &button = fButtons[node.buttonBase + b];
-			button.controller = PieGPIOCopyController(pi_be32(button.config.cells), kPieGPIOWaitNs);
+			button.controller = PieGPIOCopyLineController(button.config.cells, &button.line,
+			    &button.activeLow, kPieGPIOWaitNs);
 			if (button.controller == NULL) { return false; }
-			button.line = pi_be32(button.config.cells + 4);
-			button.activeLow = (pi_be32(button.config.cells + 8) & 1) != 0;
 			PieGPIOKernelEdges request = { button.line, button.activeLow, true, true, node.consumer, edge, &button };
 			IOSimpleLockLock(fEdgeLock);
 			button.accepting = true;
@@ -222,7 +232,7 @@ PieInputHub::setUp(Node &node)
 			    readButton(button, &button.value) != kIOReturnSuccess) { return false; }
 		}
 	} else if (node.kind == ADCKeys) {
-		node.keyADC = PieInputSARADC::copyController(node.keys.adc);
+		node.keyADC = PieInputADC::copyController(node.keys.adc);
 		int32_t raw;
 		if (node.keyADC == NULL || node.keyADC->convert(node.keys.channel, &raw) != kIOReturnSuccess) { return false; }
 		uint32_t uv = pi_microvolts((uint32_t)raw, node.keys.reference_uv);
@@ -231,6 +241,13 @@ PieInputHub::setUp(Node &node)
 		}
 		node.keyIndex = pi_adc_key(-1, uv, node.keyThresholds, node.keys.count, node.keys.release_uv);
 	} else {
+		for (unsigned i = 0; i < node.joy.output_count; i++) {
+			const uint8_t *cells = node.joy.outputs[i].cells;
+			if (PieGPIOSetLine(cells, node.joy.outputs[i].value != 0, node.consumer,
+			    kPieGPIOWaitNs) != kIOReturnSuccess) { return false; }
+			IOLog("pieinput: joystick pin bank %u line %u output %s\n", pi_be32(cells + 4),
+			    pi_be32(cells + 8), node.joy.outputs[i].value != 0 ? "high" : "low");
+		}
 		for (unsigned a = 0; a < node.joy.count; a++) {
 			const struct pi_adc_route &route = node.joy.axes[a].route;
 			if (PieGPIOApplyPinctrl(fTree.entry(route.mux_node), node.consumer, kPieGPIOWaitNs) != kIOReturnSuccess ||
@@ -239,22 +256,23 @@ PieInputHub::setUp(Node &node)
 			}
 			Axis &axis = fAxes[node.axisBase + a];
 			for (unsigned line = 0; line < 2; line++) {
-				const uint8_t *cells = route.mux_cells + line * 12;
-				uint32_t phandle = pi_be32(cells), number = pi_be32(cells + 4);
+				const uint8_t *cells = route.mux_cells + (line == 0 ? 0 : route.mux_bytes[0]);
+				uint32_t number;
+				bool activeLow;
+				IOService *controller = PieGPIOCopyLineController(cells, &number, &activeLow, kPieGPIOWaitNs);
+				if (controller == NULL) { return false; }
 				unsigned index = 0;
 				while (index < node.muxCount &&
-				    (node.muxLines[index].phandle != phandle || node.muxLines[index].line != number)) { index++; }
+				    (node.muxControllers[index] != controller || node.muxLines[index].line != number)) { index++; }
 				if (index == node.muxCount) {
-					MuxLine &pin = node.muxLines[node.muxCount++];
-					pin.phandle = phandle;
-					pin.line = number;
-					pin.controller = PieGPIOCopyController(phandle, kPieGPIOWaitNs);
-					if (pin.controller == NULL) { return false; }
-				}
+					node.muxLines[index] = { number, PI_MUX_NO_WRITER, 0, 0 };
+					node.muxControllers[index] = controller;
+					node.muxCount++;
+				} else { controller->release(); }
 				axis.muxLines[line] = index;
-				axis.muxActiveLow[line] = (pi_be32(cells + 8) & 1) != 0;
+				axis.muxActiveLow[line] = activeLow;
 			}
-			axis.adc = PieInputSARADC::copyController(route.adc);
+			axis.adc = PieInputADC::copyController(route.adc);
 			if (axis.adc == NULL) { return false; }
 		}
 		for (unsigned a = 0; a < node.axisCount; a++) {
@@ -262,6 +280,7 @@ PieInputHub::setUp(Node &node)
 			if (sampleAxis(axis, node.joy.axes[a].route.settle_us) != kIOReturnSuccess) { return false; }
 			axis.calibration.center = pi_initial_center(axis.calibration.min, axis.calibration.max, axis.raw);
 		}
+		setUpWriters(node);
 	}
 	return true;
 }
@@ -283,7 +302,7 @@ PieInputHub::drainGPIO(Node &node)
 		if (controller != NULL) { PieGPIOCall(controller, kPieGPIORelease, node.consumer, NULL, NULL); }
 	}
 	for (unsigned line = 0; line < node.muxCount; line++) {
-		IOService *controller = node.muxLines[line].controller;
+		IOService *controller = node.muxControllers[line];
 		if (controller != NULL) { PieGPIOCall(controller, kPieGPIORelease, node.consumer, NULL, NULL); }
 	}
 }
@@ -308,10 +327,13 @@ PieInputHub::releaseNode(Node &node)
 	drainGPIO(node);
 	clearNodeEdges(node);
 	for (unsigned b = 0; b < node.buttonCount; b++) { OSSafeReleaseNULL(fButtons[node.buttonBase + b].controller); }
+#ifdef kPieGPIOGetWriter
+	while (node.writerCount != 0) { node.writers[--node.writerCount] = {}; }
+#endif
 	while (node.muxCount != 0) {
 		node.muxCount--;
-		OSSafeReleaseNULL(node.muxLines[node.muxCount].controller);
-		node.muxLines[node.muxCount].valid = false;
+		OSSafeReleaseNULL(node.muxControllers[node.muxCount]);
+		node.muxLines[node.muxCount] = { 0, PI_MUX_NO_WRITER, 0, 0 };
 	}
 	OSSafeReleaseNULL(node.keyADC);
 	if (node.kind == Joystick) {
@@ -578,10 +600,7 @@ PieInputHub::assemble(void)
 		evdev_sync(fGamepad);
 	}
 	registerControls();
-	fNextCycle = mach_absolute_time() + PieInputInterval(50000);
-	bool adcKeys = false;
-	for (unsigned n = 0; n < fNodeCount; n++) { adcKeys |= fNodes[n].phase == Ready && fNodes[n].kind == ADCKeys; }
-	if (adcKeys) { fPollTimer->wakeAtTime(fNextCycle); }
+	configureSampler(false, mach_absolute_time() + PieInputInterval(50000));
 	IOLog("pieinput: assembly closed, %u/%u nodes, %u axes, %u evdev devices\n", started, fNodeCount,
 	    fActiveAxes, (unsigned)fGamepadRegistered + fKeysRegistered + fConsoleRegistered);
 }
@@ -639,33 +658,201 @@ PieInputHub::reportConsole(void)
 	evdev_sync(fConsoleDevice);
 }
 
+void
+PieInputHub::setUpWriters(Node &node)
+{
+#ifdef kPieGPIOGetWriter
+	uintptr_t keys[2 * PI_MAX_AXES], groups[2 * PI_MAX_AXES];
+	uint64_t masks[2 * PI_MAX_AXES];
+	for (unsigned i = 0; i < node.muxCount; i++) { keys[i] = (uintptr_t)node.muxControllers[i]; }
+	node.writerCount = pi_mux_group(node.muxLines, keys, node.muxCount, groups, masks);
+	for (unsigned w = 0; w < node.writerCount; w++) {
+		MuxWriter &entry = node.writers[w];
+		entry = {};
+		entry.controller = (IOService *)groups[w];
+		IOReturn result = PieGPIOGetWriter(entry.controller, masks[w], node.consumer, &entry.writer);
+		if (result == kIOReturnSuccess && entry.writer.write != NULL && entry.writer.lines == masks[w]) { continue; }
+		IOLog("pieinput: mux lines %llx: no writer (%x)\n", masks[w], result);
+		entry.writer = {};
+		pi_mux_drop(node.muxLines, node.muxCount, (int)w);
+	}
+#else
+	(void)node;
+#endif
+}
+
+const struct pi_mux_ops PieInputHub::muxOps = { muxWrite, muxSet };
+
+int
+PieInputHub::muxWrite(void *context, int writer, uint64_t mask, uint64_t levels)
+{
+#ifdef kPieGPIOGetWriter
+	const Node &node = *((MuxCall *)context)->node;
+	if (writer < 0 || (unsigned)writer >= node.writerCount) { return kIOReturnBadArgument; }
+	const PieGPIOWriter &entry = node.writers[writer].writer;
+	return entry.write != NULL ? entry.write(&entry, mask, levels) : kIOReturnNotPermitted;
+#else
+	(void)context; (void)writer; (void)mask; (void)levels;
+	return kIOReturnUnsupported;
+#endif
+}
+
+int
+PieInputHub::muxSet(void *context, unsigned index, int value)
+{
+	const MuxCall &call = *(MuxCall *)context;
+	Node &node = *call.node;
+	return node.muxControllers[index]->callPlatformFunction(call.hub->fSetOutput, false,
+	    (void *)(uintptr_t)node.muxLines[index].line, (void *)(uintptr_t)(value != 0), node.consumer, NULL);
+}
+
 IOReturn
-PieInputHub::sampleAxis(Axis &axis, unsigned settle)
+PieInputHub::selectAxis(Axis &axis)
 {
 	Node &node = fNodes[axis.node];
 	const struct pi_adc_route &route = node.joy.axes[axis.local].route;
+	int values[2];
 	for (unsigned line = 0; line < 2; line++) {
-		MuxLine &pin = node.muxLines[axis.muxLines[line]];
-		bool value = ((route.mux_channel & (1U << line)) != 0) != axis.muxActiveLow[line];
-		if (pin.valid && pin.value == value) { continue; }
-		pin.valid = false;
-		IOReturn result = PieGPIOCall(pin.controller, kPieGPIOSetOutput, (void *)(uintptr_t)pin.line,
-		    (void *)(uintptr_t)value, node.consumer);
-		if (result != kIOReturnSuccess) { return result; }
-		pin.value = value;
-		pin.valid = true;
+		values[line] = ((route.mux_channel & (1U << line)) != 0) != axis.muxActiveLow[line];
 	}
+	MuxCall call = { this, &node };
+	return pi_mux_select(node.muxLines, node.muxCount, axis.muxLines, values, &muxOps, &call);
+}
+
+IOReturn
+PieInputHub::sampleAxis(Axis &axis, unsigned settle)
+{
+	IOReturn result = selectAxis(axis);
+	if (result != kIOReturnSuccess) { return result; }
 	if (settle != 0) { IODelay(settle); }
+	const struct pi_adc_route &route = fNodes[axis.node].joy.axes[axis.local].route;
 	return axis.adc != NULL ? axis.adc->convert(route.channel, &axis.raw) : kIOReturnNoDevice;
 }
 
-void
-PieInputHub::sampleKeys(Node &node)
+const struct pi_sampler_ops PieInputHub::samplerOps = {
+	samplerClock, samplerSelect, samplerStart, samplerFinish, samplerCancel, samplerReport
+};
+
+uint64_t
+PieInputHub::samplerClock(void *)
 {
-	int32_t raw;
-	if (node.keyADC == NULL || node.keyADC->convert(node.keys.channel, &raw) != kIOReturnSuccess) { return; }
-	uint32_t uv = pi_microvolts((uint32_t)raw, node.keys.reference_uv);
-	node.keyIndex = pi_adc_key(node.keyIndex, uv, node.keyThresholds, node.keys.count, node.keys.release_uv);
+	return mach_absolute_time();
+}
+
+int
+PieInputHub::samplerSelect(void *context, unsigned index)
+{
+	PieInputHub *self = (PieInputHub *)context;
+	const Slot &slot = self->fSlots[index];
+	if (!slot.axis) { return 0; }
+	return self->selectAxis(self->fAxes[slot.index]) == kIOReturnSuccess ? 0 : -1;
+}
+
+int
+PieInputHub::samplerStart(void *context, unsigned index)
+{
+	const Slot &slot = ((PieInputHub *)context)->fSlots[index];
+	return slot.adc != NULL && slot.adc->begin(slot.channel) == kIOReturnSuccess ? 0 : -1;
+}
+
+int
+PieInputHub::samplerFinish(void *context, unsigned index, int32_t *raw)
+{
+	const Slot &slot = ((PieInputHub *)context)->fSlots[index];
+	IOReturn result = slot.adc != NULL ? slot.adc->finish(raw) : kIOReturnNoDevice;
+	return result == kIOReturnSuccess ? PI_SAMPLE_DONE : result == kIOReturnNotReady ? PI_SAMPLE_PENDING : PI_SAMPLE_FAILED;
+}
+
+void
+PieInputHub::samplerCancel(void *context, unsigned index, int timedOut)
+{
+	const Slot &slot = ((PieInputHub *)context)->fSlots[index];
+	if (slot.adc != NULL) { slot.adc->cancel(timedOut != 0); }
+}
+
+void
+PieInputHub::samplerReport(void *context, const int32_t *raw, uint32_t mask, int complete)
+{
+	((PieInputHub *)context)->sampled(raw, mask, complete != 0);
+}
+
+void
+PieInputHub::sampled(const int32_t *raw, uint32_t mask, bool)
+{
+	bool axes = false;
+	for (unsigned i = 0; i < fSampler.count; i++) {
+		if ((mask & (1U << i)) == 0) { continue; }
+		const Slot &slot = fSlots[i];
+		if (slot.axis) {
+			Axis &axis = fAxes[slot.index];
+			axis.raw = raw[i];
+			if (fGamepadRegistered) {
+				evdev_push_abs(fGamepad, (uint16_t)fNodes[axis.node].joy.axes[axis.local].code,
+				    pi_scale(&axis.calibration, axis.raw));
+				axes = true;
+			}
+		} else {
+			Node &node = fNodes[slot.index];
+			uint32_t uv = pi_microvolts((uint32_t)raw[i], node.keys.reference_uv);
+			node.keyIndex = pi_adc_key(node.keyIndex, uv, node.keyThresholds, node.keys.count, node.keys.release_uv);
+		}
+	}
+	if (axes) { evdev_sync(fGamepad); }
+	if (fAxisSlots != 0) {
+		uint64_t now = mach_absolute_time();
+		fRateCount++;
+		uint64_t span = PieInputNanoseconds(now - fRateStart);
+		if (span >= 1000000000ULL) {
+			fPollHz = (int32_t)(fRateCount * 1000000000ULL / span);
+			fRateStart = now;
+			fRateCount = 0;
+		}
+	}
+	reportKeys();
+}
+
+void
+PieInputHub::setSettle(void)
+{
+	for (unsigned i = 0; i < fAxisSlots; i++) {
+		fSampler.slots[i].settle = fSettleUs != 0 ? PieInputInterval((uint32_t)fSettleUs) : 0;
+	}
+}
+
+void
+PieInputHub::stopSampler(void)
+{
+	pi_sampler_stop(&fSampler, &samplerOps, this);
+	if (fPollTimer != NULL) { fPollTimer->cancelTimeout(); }
+}
+
+void
+PieInputHub::configureSampler(bool open, uint64_t at)
+{
+	pi_sampler_stop(&fSampler, &samplerOps, this);
+	unsigned count = 0;
+	fAxisSlots = 0;
+	if (open && fGamepadRegistered) {
+		for (unsigned a = 0; a < fActiveAxes && count < PI_SAMPLER_SLOTS; a++) {
+			const Axis &axis = fAxes[fAxisOrder[a]];
+			fSlots[count++] = { true, fAxisOrder[a], axis.adc, fNodes[axis.node].joy.axes[axis.local].route.channel };
+		}
+		fAxisSlots = count;
+	}
+	for (unsigned n = 0; n < fNodeCount && count < PI_SAMPLER_SLOTS; n++) {
+		const Node &node = fNodes[n];
+		if (node.phase == Ready && node.kind == ADCKeys) { fSlots[count++] = { false, n, node.keyADC, node.keys.channel }; }
+	}
+	pi_sampler_configure(&fSampler, count, PieInputInterval(open ? 4000 : 50000));
+	for (unsigned i = 0; i < count; i++) {
+		PieInputADC::Timing limits = fSlots[i].adc != NULL ? fSlots[i].adc->timing() : PieInputADC::Timing{ 1, 1, 1 };
+		fSampler.slots[i] = { 0, PieInputInterval(limits.firstUs), PieInputInterval(limits.retryUs),
+		    PieInputInterval(limits.timeoutUs) };
+	}
+	setSettle();
+	uint64_t wake = pi_sampler_start(&fSampler, at);
+	if (wake != 0) { fPollTimer->wakeAtTime(wake); }
+	else { fPollTimer->cancelTimeout(); }
 }
 
 void
@@ -673,35 +860,10 @@ PieInputHub::poll(void)
 {
 	if (fStopping || !fSealed) { return; }
 	uint64_t start = mach_absolute_time();
-	if (fOpen && fGamepadRegistered) {
-		for (unsigned a = 0; a < fActiveAxes; a++) {
-			Axis &axis = fAxes[fAxisOrder[a]];
-			if (sampleAxis(axis, (unsigned)fSettleUs) != kIOReturnSuccess) { continue; }
-			evdev_push_abs(fGamepad, (uint16_t)fNodes[axis.node].joy.axes[axis.local].code,
-			    pi_scale(&axis.calibration, axis.raw));
-		}
-		evdev_sync(fGamepad);
-		fRateCount++;
-		uint64_t span = PieInputNanoseconds(start - fRateStart);
-		if (span >= 1000000000ULL) {
-			fPollHz = (int32_t)(fRateCount * 1000000000ULL / span);
-			fRateStart = start;
-			fRateCount = 0;
-		}
-	}
-	bool adcKeys = false;
-	for (unsigned n = 0; n < fNodeCount; n++) {
-		if (fNodes[n].phase == Ready && fNodes[n].kind == ADCKeys) { sampleKeys(fNodes[n]); adcKeys = true; }
-	}
-	reportKeys();
-	uint64_t finish = mach_absolute_time(), elapsed = PieInputNanoseconds(finish - start);
-	if (elapsed > fCycleMaxNs) { fCycleMaxNs = elapsed; }
-	if (fOpen || adcKeys) {
-		uint64_t interval = PieInputInterval(fOpen ? 4000 : 50000);
-		fNextCycle += interval;
-		if (fNextCycle <= finish) { fNextCycle = finish + interval; }
-		fPollTimer->wakeAtTime(fNextCycle);
-	}
+	uint64_t wake = pi_sampler_run(&fSampler, &samplerOps, this);
+	if (wake != 0) { fPollTimer->wakeAtTime(wake); }
+	uint64_t elapsed = PieInputNanoseconds(mach_absolute_time() - start);
+	if (elapsed > fStepMaxNs) { fStepMaxNs = elapsed; }
 }
 
 int
@@ -713,11 +875,7 @@ PieInputHub::opened(bool open)
 		fPollHz = 0;
 		fRateCount = 0;
 		fRateStart = mach_absolute_time();
-		fNextCycle = fRateStart + PieInputInterval(open ? 1 : 50000);
-		bool adcKeys = false;
-		for (unsigned n = 0; n < fNodeCount; n++) { adcKeys |= fNodes[n].phase == Ready && fNodes[n].kind == ADCKeys; }
-		if (open || adcKeys) { fPollTimer->wakeAtTime(fNextCycle); }
-		else { fPollTimer->cancelTimeout(); }
+		if (fSealed) { configureSampler(open, fRateStart + PieInputInterval(open ? 1 : 50000)); }
 		return kIOReturnSuccess;
 	});
 	return result == kIOReturnSuccess || !open ? 0 : ENXIO;
@@ -751,6 +909,11 @@ PieInputHub::registerControls(void)
 	addControl(children, "adc_timeouts", CTLTYPE_QUAD | CTLFLAG_RD, CTL_ADC_TIMEOUTS, "QU");
 	addControl(children, "adc_max_ns", CTLTYPE_QUAD | CTLFLAG_RD, CTL_ADC_MAX, "QU");
 	addControl(children, "cycle_max_ns", CTLTYPE_QUAD | CTLFLAG_RD, CTL_CYCLE_MAX, "QU");
+	addControl(children, "adc_min_ns", CTLTYPE_QUAD | CTLFLAG_RD, CTL_ADC_MIN, "QU");
+	addControl(children, "step_max_ns", CTLTYPE_QUAD | CTLFLAG_RD, CTL_STEP_MAX, "QU");
+	addControl(children, "overruns", CTLTYPE_QUAD | CTLFLAG_RD, CTL_OVERRUNS, "QU");
+	addControl(children, "conversions", CTLTYPE_QUAD | CTLFLAG_RD, CTL_CONVERSIONS, "QU");
+	addControl(children, "checks", CTLTYPE_QUAD | CTLFLAG_RD, CTL_CHECKS, "QU");
 	const char *fields[] = { "min", "center", "max", "flat", "invert" };
 	for (unsigned a = 0; a < fActiveAxes; a++) {
 		char name[24];
@@ -765,14 +928,15 @@ PieInputHub::registerControls(void)
 }
 
 void
-PieInputHub::adcStatistics(uint64_t *timeouts, uint64_t *maximum)
+PieInputHub::adcStatistics(uint64_t *timeouts, uint64_t *maximum, uint64_t *minimum)
 {
-	*timeouts = *maximum = 0;
+	*timeouts = *maximum = *minimum = 0;
 	for (unsigned i = 0; i < fADCCount; i++) {
-		uint64_t failures, longest;
-		fADCs[i]->statistics(&failures, &longest);
+		uint64_t failures, longest, shortest;
+		fADCs[i]->statistics(&failures, &longest, &shortest);
 		*timeouts += failures;
 		if (longest > *maximum) { *maximum = longest; }
+		if (shortest != 0 && (*minimum == 0 || shortest < *minimum)) { *minimum = shortest; }
 	}
 }
 
@@ -803,19 +967,21 @@ PieInputHub::control(int selector, struct sysctl_req *req)
 			out->scalar = fSettleUs;
 			if (write) {
 				if (requested < 0 || requested > 1000) { out->error = EINVAL; }
-				else { fSettleUs = requested; }
+				else { fSettleUs = requested; setSettle(); }
 			}
 		} else if (selector == CTL_POLL) { out->scalar = fPollHz; }
 		else if (selector == CTL_RAW) {
 			out->bytes = fActiveAxes * sizeof(int32_t);
 			for (unsigned a = 0; a < fActiveAxes; a++) { out->raw[a] = fAxes[fAxisOrder[a]].raw; }
-		} else if (selector == CTL_ADC_TIMEOUTS || selector == CTL_ADC_MAX) {
-			uint64_t failures, maximum;
-			adcStatistics(&failures, &maximum);
-			out->quad = selector == CTL_ADC_TIMEOUTS ? failures : maximum;
+		} else if (selector == CTL_ADC_TIMEOUTS || selector == CTL_ADC_MAX || selector == CTL_ADC_MIN) {
+			uint64_t failures, maximum, minimum;
+			adcStatistics(&failures, &maximum, &minimum);
+			out->quad = selector == CTL_ADC_TIMEOUTS ? failures : selector == CTL_ADC_MAX ? maximum : minimum;
 			out->bytes = sizeof(out->quad);
-		} else if (selector == CTL_CYCLE_MAX) {
-			out->quad = fCycleMaxNs;
+		} else if (selector >= CTL_CYCLE_MAX && selector <= CTL_CHECKS) {
+			out->quad = selector == CTL_CYCLE_MAX ? PieInputNanoseconds(fSampler.longest_cycle) :
+			    selector == CTL_STEP_MAX ? fStepMaxNs : selector == CTL_OVERRUNS ? fSampler.overruns :
+			    selector == CTL_CONVERSIONS ? fSampler.conversions : fSampler.checks;
 			out->bytes = sizeof(out->quad);
 		} else if (selector >= CTL_AXIS) {
 			unsigned a = (unsigned)(selector - CTL_AXIS) / AXIS_FIELDS;
@@ -839,7 +1005,9 @@ PieInputHub::control(int selector, struct sysctl_req *req)
 			out->scalar = field == AXIS_FLAT ? axis.flat : *value;
 			if (write) {
 				*value = requested;
-				if (!pi_calibration_valid(&next) || (next.min < next.max) != (axis.calibration.min < axis.calibration.max)) {
+				uint32_t limit = fNodes[axis.node].joy.axes[axis.local].route.raw_max;
+				if (!pi_calibration_valid(&next) || next.min > (int32_t)limit || next.max > (int32_t)limit ||
+				    (next.min < next.max) != (axis.calibration.min < axis.calibration.max)) {
 					out->error = EINVAL;
 				} else { axis.calibration = next; }
 			}
@@ -858,7 +1026,7 @@ PieInputHub::shutdown(void)
 	if (fLifecycle != NULL) { IOLockLock(fLifecycle); }
 	if (fStopping) { if (fLifecycle != NULL) { IOLockUnlock(fLifecycle); } return; }
 	if (fAdded & 1U) {
-		fGate->runActionBlock(^IOReturn { fStopping = true; fOpen = false; return kIOReturnSuccess; });
+		fGate->runActionBlock(^IOReturn { fStopping = true; fOpen = false; stopSampler(); return kIOReturnSuccess; });
 	} else { fStopping = true; }
 	if (fEdgeLock != NULL) {
 		IOSimpleLockLock(fEdgeLock);
@@ -932,6 +1100,7 @@ PieInputHub::free(void)
 	OSSafeReleaseNULL(fGate);
 	OSSafeReleaseNULL(fLoop);
 	OSSafeReleaseNULL(fContext);
+	OSSafeReleaseNULL(fSetOutput);
 	fTree.clear();
 	if (fEdgeLock != NULL) { IOSimpleLockFree(fEdgeLock); fEdgeLock = NULL; }
 	if (fLifecycle != NULL) { IOLockFree(fLifecycle); fLifecycle = NULL; }
