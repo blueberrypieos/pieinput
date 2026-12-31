@@ -94,6 +94,32 @@ pi_scale(const struct pi_calibration *c, int32_t raw)
 }
 
 static inline int32_t
+pi_scale_trigger(const struct pi_calibration *c, int32_t raw)
+{
+	return pi_calibration_valid(c) ? (int32_t)(((int64_t)pi_scale(c, raw) + 32768) / 2) : 0;
+}
+
+static inline struct pi_calibration
+pi_initial_trigger(int32_t min, int32_t max, int32_t raw, int32_t margin)
+{
+	struct pi_calibration c = { min, 0, max };
+	int32_t low = pi_low(min, max), high = pi_high(min, max), half = low + (high - low) / 2;
+	int32_t rest = min < max ? raw + margin : raw - margin;
+	if (raw >= low && raw <= high && (min < max ? rest < half : rest > half)) { c.min = rest; }
+	c.center = c.min + (c.max - c.min) / 2;
+	return c;
+}
+
+static inline struct pi_calibration
+pi_trigger_range(int32_t low, int32_t high, int32_t rest)
+{
+	int32_t pressed = high - rest >= rest - low ? high : low, margin = (pressed - rest) / 32;
+	struct pi_calibration c = { rest + margin, 0, pressed - margin };
+	c.center = c.min + (c.max - c.min) / 2;
+	return c;
+}
+
+static inline int32_t
 pi_scale_width(const struct pi_calibration *c, int32_t width)
 {
 	int32_t span = pi_high(c->min, c->max) - pi_low(c->min, c->max);

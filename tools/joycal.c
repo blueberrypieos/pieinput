@@ -106,11 +106,18 @@ compare_int(const void *a, const void *b)
 static int
 calibrate(struct pi_calibration *c, unsigned count)
 {
+	int32_t trigger[PI_TOOL_MAX_AXES];
+	int triggers = 0;
+	for (unsigned i = 0; i < count; i++) {
+		if (pi_read_trigger(i, &trigger[i]) < 0) { return -1; }
+		triggers |= trigger[i] != 0;
+	}
 	int fd = pi_open_device(PI_PRODUCT_GAMEPAD);
 	if (fd < 0) { return -1; }
 	int32_t low[PI_TOOL_MAX_AXES], high[PI_TOOL_MAX_AXES], raw[PI_TOOL_MAX_AXES];
 	for (unsigned i = 0; i < count; i++) { low[i] = PI_RAW_MAX; high[i] = 0; }
-	puts("Move both sticks around fully, then let go. Press Enter when done.");
+	puts(triggers ? "Move both sticks around fully and press both triggers fully, then let go. Press Enter when done." :
+	    "Move both sticks around fully, then let go. Press Enter when done.");
 	fflush(stdout);
 	struct pollfd input = { STDIN_FILENO, POLLIN, 0 };
 	int error = 0;
@@ -136,7 +143,7 @@ calibrate(struct pi_calibration *c, unsigned count)
 		}
 	}
 	int32_t samples[PI_TOOL_MAX_AXES][17];
-	if (!error) { puts("Leave both sticks centred."); }
+	if (!error) { puts(triggers ? "Leave the sticks and triggers alone." : "Leave both sticks centred."); }
 	for (unsigned sample = 0; sample < 17 && !error; sample++) {
 		struct timespec pause = { 0, 10000000 };
 		while (nanosleep(&pause, &pause) < 0 && errno == EINTR) { }
@@ -148,6 +155,11 @@ calibrate(struct pi_calibration *c, unsigned count)
 	close(fd);
 	for (unsigned i = 0; i < count && !error; i++) {
 		qsort(samples[i], 17, sizeof(int32_t), compare_int);
+		if (trigger[i]) {
+			c[i] = pi_trigger_range(low[i], high[i], samples[i][8]);
+			if (high[i] - low[i] < 200 || !pi_calibration_valid(&c[i])) { error = ERANGE; }
+			continue;
+		}
 		int inverse = c[i].min > c[i].max;
 		c[i].min = inverse ? high[i] : low[i];
 		c[i].max = inverse ? low[i] : high[i];

@@ -16,6 +16,7 @@
 
 int pi_bit(const uint8_t *, unsigned);
 int pi_open_device(unsigned);
+int pi_open_named(const char *);
 int pi_list_devices(void);
 uint64_t pi_now_ms(void);
 int pi_read_raw(int32_t *, unsigned *);
@@ -25,6 +26,7 @@ int pi_write_axis(unsigned, const char *, int32_t);
 int pi_apply_calibration(const struct pi_calibration *, unsigned);
 int pi_read_invert(unsigned, int32_t *);
 int pi_set_invert(unsigned, int32_t);
+int pi_read_trigger(unsigned, int32_t *);
 int pi_board_target(char *, size_t);
 const char *pi_key_name(unsigned);
 const char *pi_axis_name(unsigned);

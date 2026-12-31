@@ -1,17 +1,19 @@
 .\" SPDX-License-Identifier: BSD-2-Clause
 .\" Copyright (c) 2026 The Blueberry Pie OS Authors
-.TH GAMEPADTEST 1 "26 November 2026" "pieinput 1"
+.TH GAMEPADTEST 1 "28 December 2026" "pieinput 4"
 .SH NAME
 gamepadtest \- list input devices or test gamepad controls
 .SH SYNOPSIS
 .B gamepadtest
-.RB [ \-l | \-s ]
+.RB [ \-l | \-r | \-s ]
 .SH DESCRIPTION
 Without an option,
 .B gamepadtest
 finds the PIE Gamepad and Keys devices and asks for each control in turn.
 It tests the labelled A, B, X and Y buttons, the d-pad, shoulders,
-stick buttons, Start, Select, MODE, volume buttons and both sticks.
+stick buttons, Start, Select, Home (MODE), volume buttons and both sticks,
+and Back on a board that has it.
+The volume buttons can also be on the kernel's own device for them.
 Each press or movement must arrive within ten seconds.
 A release or return to centre must follow within another ten seconds.
 The test checks the event code, value and source device.
@@ -31,6 +33,9 @@ It grabs the gamepad during the test to suppress console mappings.
 .B \-l
 List evdev devices with names, bus and device IDs, event types,
 key codes and absolute-axis ranges, flat and fuzz values.
+.TP
+.B \-r
+Run the vibration motor at three strengths, and then stop it early.
 .TP
 .B \-s
 Test only the sticks.

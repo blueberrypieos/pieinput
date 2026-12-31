@@ -1,6 +1,6 @@
 .\" SPDX-License-Identifier: BSD-2-Clause
 .\" Copyright (c) 2026 The Blueberry Pie OS Authors
-.TH JOYCAL 1 "26 November 2026" "pieinput 1"
+.TH JOYCAL 1 "28 December 2026" "pieinput 4"
 .SH NAME
 joycal \- calibrate PIE gamepad axes
 .SH SYNOPSIS
@@ -16,7 +16,9 @@ of seventeen samples for each centre.
 It opens the gamepad during sampling so that axis polling is active.
 .PP
 The observed range must contain the centre.
-The current direction of every axis is preserved.
+The current direction of every stick axis is preserved.
+A trigger has to be pressed fully as well.
+Its min is taken from its rest and its max from its pressed end.
 Calibration is applied through
 .B hw.pieinput.axisN
 and saved atomically in

@@ -2,12 +2,15 @@
 
 pieinput.kext turns device-tree buttons and analogue sticks into evdev input
 devices for PIE. It matches gpio-keys, adc-keys, adc-joystick,
-rockchip,rk3568-saradc and allwinner,sun50i-h616-gpadc. GPIO access uses piegpio.
+rockchip,rk3568-saradc, allwinner,sun50i-h616-gpadc, mangmi,air-x-pro-gamepad
+and awinic,aw20036. GPIO access uses piegpio.
 
 ## Build and install
 
-Use pietoolchain and a kernel-dev package with evdev, Rockchip and sunxi exports.
-The build checks the kext against the BCM2711, BCM2712, RK3566 and H700 kernels.
+Use pietoolchain and a kernel-dev package with evdev, Rockchip and sunxi exports
+with `<pie/spi.h>` and `<pie/i2c.h>`. The build checks the kext against the
+BCM2711, BCM2712, RK3566 and H700 kernels. The kext loads only on a kernel that
+exports `pie_spi_transfer` and `pie_i2c_transfer`, 12377.121.6+pie31 or later.
 
 ```
 make PIETOOLCHAIN=/usr/lib/pietoolchain KERNEL_DEV=kdev O=out
@@ -61,6 +64,81 @@ On the RG40XX H, joystick pinctrl owns PI0. The driver drives it high before
 sampling. An explicit pinctrl output-low or output-high overrides that default.
 The active-low mux select lines are PI1 and PI2.
 
+## MANGMI Air X Pro
+
+A microcontroller on SPI reads the buttons, sticks and triggers
+(`core/pieinput_mcu.h`). Its node is `mangmi,air-x-pro-gamepad`, a child of
+the SPI controller's:
+
+| Property | Meaning |
+| --- | --- |
+| `linux,keycodes` | A code for each button, from bit 0. 0 is a bit without a button |
+| `power-gpios` | The supplies of the controller, the sticks and the triggers |
+| `boot-gpios` | Its two mode pins. The driver holds them at 1 and 0, its own firmware |
+| `reset-gpios` | Its reset |
+| `ready-gpios` | Goes active for a change of the buttons, and for new axes |
+| `axis@N` | Channel N, with the properties of an adc-joystick's axis |
+| `pie,trigger` | On an axis that rests at one end |
+
+Select, Start, Home and Back are not on the controller. They have pins of
+their own, and are ordinary `gpio-keys`. The kernel reads the volume and
+power keys.
+
+The driver never puts the controller into its update mode. It refuses a node
+in which two of the lines are the same, or a supply, mode pin or reset is
+active low.
+
+It asks for the buttons when their line says so, and every 100 ms while one
+is down, the line stays active or the last answer was not valid. A release
+counts when two answers in a row show it. It asks for the axes while the
+gamepad is open, at most every 4 ms, and with `pieinput.console=1` at most
+every second while it is closed. They are reported when they move, and about
+every two seconds when they do not. A channel above 4095 keeps its last
+value, and after five seconds its stick rests in the centre or its trigger is let
+go until it is valid again. An answer of zeros, or without any valid channel, is not a report.
+
+After five seconds without a valid report of the axes, or of failed answers
+for the buttons, all buttons are released, the sticks centred and the triggers
+let go. Then the controller is reset, and both are read again. The wait doubles
+up to a minute. It is five seconds again once the axes and the buttons are both
+valid.
+
+A trigger reports 0 at rest through 32767. Its `min` is where it starts, a
+little past where it rests at start, its `max` is fully pressed, and its
+`center` is where it gives half. On this board a pressed trigger reads less
+than one at rest, so `min` is above `max`. Until joycal has run, `max` is the end of
+the DT range, which a pressed trigger may not reach.
+
+| Sysctl | Access | Meaning |
+| --- | --- | --- |
+| `hw.pieinput.mcu_reports` | read | Axis reports read |
+| `hw.pieinput.mcu_errors` | read | Answers that were not valid, each asked again |
+| `hw.pieinput.mcu_restarts` | read | Resets after silence |
+
+### Vibration
+
+The gamepad takes FF_RUMBLE effects where the kernel drives a motor. The
+kernel plays them (`evdev_ff.c`) and ends each at its length, at the latest
+after ten seconds, or when the program that started it closes the gamepad.
+
+### Stick lights
+
+`kext/PieInputLights.cpp` drives the ring of lights under each stick, an
+AW20036 on I2C (`core/pieinput_aw20036.h`). The rings are dark at start. Its
+node is `awinic,aw20036`:
+
+| Property | Meaning |
+| --- | --- |
+| `reg` | Its address |
+| `label` | The sysctl's name: `left` or `right` |
+| `power-gpios` | The supply, which both share |
+| `enable-gpios` | Its enable line |
+
+`hw.lights.left` and `hw.lights.right` hold a colour each, 0xRRGGBB, and 0
+turns the ring off. The driver never sets more current or brightness than the
+board's own software does. When it stops, or its start fails, it switches the
+enable line off, and the supply with the last ring.
+
 ## Calibration and timing
 
 Axes report -32768 through 32767 in their DT direction, unless
@@ -79,6 +157,7 @@ RK3566 axes retain their ten-bit limit of 1023.
 | `hw.pieinput.axisN.max` | root write | Raw endpoint for the positive output |
 | `hw.pieinput.axisN.flat` | read | Advertised scaled flat |
 | `hw.pieinput.axisN.invert` | root write | 1 when the axis runs opposite to its DT direction |
+| `hw.pieinput.axisN.trigger` | read | 1 for an axis that rests at one end |
 | `hw.pieinput.settle_us` | root write | Mux settle delay, 0 through 1000, default from DT |
 | `hw.pieinput.poll_hz` | read | Observed open-cycle rate, zero while closed |
 | `hw.pieinput.raw` | read | Array of signed 32-bit raw axis values |
@@ -129,14 +208,19 @@ same timing counters cover both converters.
 ## Tools
 
 `gamepadtest -l` lists evdev devices and capabilities. `gamepadtest` guides
-27 button and stick checks, and `gamepadtest -s` only the 8 stick checks.
+27 button and stick checks, and one more on a board with a Back button.
+`gamepadtest -s` runs only the 8 stick checks. The volume buttons can also
+be on the kernel's own device for them.
+`gamepadtest -r` runs the vibration motor at three strengths.
 Every check needs a press or movement followed by a release or return.
 Before each check it waits up to ten seconds for all controls to be at
 rest. Movement on the other axis of the stick under test is ignored.
-It grabs the gamepad during testing.
+It grabs the gamepad during testing. L2 and R2 are checked as axes on a
+gamepad without buttons for them.
 
 `joycal` opens the gamepad, samples raw extrema and captures the centre.
-It preserves direction, applies the values and saves them atomically in
+For a trigger it captures the rest and the pressed end, whichever way it runs.
+It preserves the sticks' direction, applies the values and saves them atomically in
 `/etc/pie/gamepad.conf`. The file holds min, center and max for each axis.
 `joycal -a` applies that file. It waits up to sixty seconds for input sysctls.
 It sets each axis direction to match the file before writing the values.

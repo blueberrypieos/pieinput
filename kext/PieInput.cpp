@@ -41,10 +41,11 @@ static const struct sysctl_oid valueTemplate = SYSCTL_STRUCT_INIT(_hw, OID_AUTO,
 
 enum {
 	CTL_SETTLE, CTL_POLL, CTL_RAW, CTL_ADC_TIMEOUTS, CTL_ADC_MAX, CTL_CYCLE_MAX, CTL_ADC_MIN, CTL_STEP_MAX,
-	CTL_OVERRUNS, CTL_CONVERSIONS, CTL_CHECKS, CTL_AXIS = 256
+	CTL_OVERRUNS, CTL_CONVERSIONS, CTL_CHECKS,
+	CTL_MCU_REPORTS, CTL_MCU_ERRORS, CTL_MCU_RESTARTS, CTL_AXIS = 256
 };
-enum { AXIS_MIN, AXIS_CENTER, AXIS_MAX, AXIS_FLAT, AXIS_INVERT, AXIS_FIELDS };
-static_assert(PI_INPUT_OIDS == 12 + (1 + AXIS_FIELDS) * PI_MAX_AXES, "one root, eleven scalars and each axis node with its fields");
+enum { AXIS_MIN, AXIS_CENTER, AXIS_MAX, AXIS_FLAT, AXIS_INVERT, AXIS_TRIGGER, AXIS_FIELDS };
+static_assert(PI_INPUT_OIDS == 15 + (1 + AXIS_FIELDS) * PI_MAX_AXES, "one root, fourteen scalars and each axis node with its fields");
 
 PieInputHub *
 PieInputHub::fromOwner(OSObject *owner)
@@ -100,6 +101,7 @@ PieInputHub::collect(void)
 		if (pi_compatible(&fTree.api, i, "gpio-keys")) { kind = GPIOKeys; }
 		else if (pi_compatible(&fTree.api, i, "adc-keys")) { kind = ADCKeys; }
 		else if (pi_compatible(&fTree.api, i, "adc-joystick")) { kind = Joystick; }
+		else if (pi_compatible(&fTree.api, i, "mangmi,air-x-pro-gamepad")) { kind = Controller; }
 		else { continue; }
 		if (fNodeCount == PI_INPUT_NODES) { return false; }
 		unsigned nodeIndex = fNodeCount++;
@@ -109,7 +111,9 @@ PieInputHub::collect(void)
 		if (!pi_phandle(&fTree.api, i, &node.handle)) { return false; }
 		snprintf(node.consumer, sizeof(node.consumer), "pieinput-%08x", node.handle);
 		int error = kind == GPIOKeys ? pi_parse_gpio_keys(&fTree.api, i, &node.gpio) :
-		    kind == ADCKeys ? pi_parse_adc_keys(&fTree.api, i, &node.keys) : pi_parse_joystick(&fTree.api, i, &node.joy);
+		    kind == ADCKeys ? pi_parse_adc_keys(&fTree.api, i, &node.keys) :
+		    kind == Joystick ? pi_parse_joystick(&fTree.api, i, &node.joy) :
+		    pi_parse_mcu(&fTree.api, i, &node.mcuConfig, &node.joy);
 		if (error != 0) {
 			node.phase = Failed;
 			IOLog("pieinput: DT node %08x rejected, parse error %d\n", node.handle, error);
@@ -125,7 +129,8 @@ PieInputHub::collect(void)
 				button.node = nodeIndex;
 				button.config = node.gpio.buttons[b];
 			}
-		} else if (kind == Joystick) {
+		} else if (kind == Joystick || kind == Controller) {
+			if (fButtonCount + node.mcuConfig.button_count > PI_MAX_BUTTONS) { return false; }
 			if (fAxisCount + node.joy.count > PI_MAX_AXES) { return false; }
 			bool duplicate = false;
 			for (unsigned a = 0; a < node.joy.count; a++) {
@@ -150,6 +155,19 @@ PieInputHub::collect(void)
 				axis.treeInverse = axis.calibration.min > axis.calibration.max;
 				axis.flat = pi_scale_width(&axis.calibration, (int32_t)node.joy.axes[a].flat);
 				axis.fuzz = pi_scale_width(&axis.calibration, (int32_t)node.joy.axes[a].fuzz);
+				axis.trigger = node.joy.axes[a].trigger != 0;
+				if (axis.trigger) {
+					axis.flat = 0;
+					axis.fuzz /= 2;
+				}
+			}
+			node.buttonBase = fButtonCount;
+			node.buttonCount = node.mcuConfig.button_count;
+			for (unsigned b = 0; b < node.buttonCount; b++) {
+				Button &button = fButtons[fButtonCount++];
+				button.hub = this;
+				button.node = nodeIndex;
+				button.config.code = node.mcuConfig.codes[b];
 			}
 		}
 	}
@@ -212,11 +230,38 @@ PieInputHub::removeADC(PieInputADC *adc)
 	else if (result == kIOReturnSuccess) { adc->release(); }
 }
 
+unsigned
+PieInputHub::keyCount(const Node &node)
+{
+	return node.kind == ADCKeys ? node.keys.count : node.buttonCount;
+}
+
+uint32_t
+PieInputHub::keyCode(const Node &node, unsigned b)
+{
+	return node.kind == ADCKeys ? node.keys.buttons[b].code : fButtons[node.buttonBase + b].config.code;
+}
+
+int32_t
+PieInputHub::scaled(const Axis &axis)
+{
+	return axis.trigger ? pi_scale_trigger(&axis.calibration, axis.raw) : pi_scale(&axis.calibration, axis.raw);
+}
+
+void
+PieInputHub::calibrate(const Node &node, unsigned a)
+{
+	Axis &axis = fAxes[node.axisBase + a];
+	struct pi_calibration &c = axis.calibration;
+	if (axis.trigger) { c = pi_initial_trigger(c.min, c.max, axis.raw, (int32_t)node.joy.axes[a].flat); }
+	else { c.center = pi_initial_center(c.min, c.max, axis.raw); }
+}
+
 bool
-PieInputHub::setUp(Node &node)
+PieInputHub::setUp(Node &node, IOService *provider)
 {
 	IORegistryEntry *dtNode = fTree.entry(node.treeNode);
-	node.pins = node.kind == GPIOKeys || node.kind == Joystick || dtNode->getProperty("pinctrl-0") != NULL;
+	node.pins = node.kind != ADCKeys || dtNode->getProperty("pinctrl-0") != NULL;
 	if (PieGPIOApplyPinctrl(dtNode, node.consumer, kPieGPIOWaitNs) != kIOReturnSuccess) { return false; }
 	if (node.kind == GPIOKeys) {
 		for (unsigned b = 0; b < node.gpio.count; b++) {
@@ -240,6 +285,15 @@ PieInputHub::setUp(Node &node)
 			node.keyThresholds[b] = node.keys.buttons[b].press_uv;
 		}
 		node.keyIndex = pi_adc_key(-1, uv, node.keyThresholds, node.keys.count, node.keys.release_uv);
+	} else if (node.kind == Controller) {
+		for (unsigned a = 0; a < node.axisCount; a++) {
+			Axis &axis = fAxes[node.axisBase + a];
+			axis.raw = axis.trigger ? axis.calibration.min : (axis.calibration.min + axis.calibration.max) / 2;
+		}
+		node.mcu = (PieInputMCU *)IOMallocZero(sizeof(PieInputMCU));
+		if (node.mcu == NULL || !node.mcu->start(this, (unsigned)(&node - fNodes), provider, &node.mcuConfig,
+		    node.consumer)) { return false; }
+		for (unsigned a = 0; a < node.axisCount; a++) { calibrate(node, a); }
 	} else {
 		for (unsigned i = 0; i < node.joy.output_count; i++) {
 			const uint8_t *cells = node.joy.outputs[i].cells;
@@ -278,7 +332,7 @@ PieInputHub::setUp(Node &node)
 		for (unsigned a = 0; a < node.axisCount; a++) {
 			Axis &axis = fAxes[node.axisBase + a];
 			if (sampleAxis(axis, node.joy.axes[a].route.settle_us) != kIOReturnSuccess) { return false; }
-			axis.calibration.center = pi_initial_center(axis.calibration.min, axis.calibration.max, axis.raw);
+			calibrate(node, a);
 		}
 		setUpWriters(node);
 	}
@@ -292,6 +346,35 @@ PieInputHub::readButton(Button &button, bool *value)
 	IOReturn result = PieGPIOCall(button.controller, kPieGPIOGetValue, (void *)(uintptr_t)button.line, &pin, NULL);
 	if (result == kIOReturnSuccess) { *value = (pin != 0) != button.activeLow; }
 	return result;
+}
+
+bool
+PieInputHub::stopController(Node &node)
+{
+	if (node.mcu == NULL) { return true; }
+	if (!node.mcu->stop()) { return false; }
+	IOFree(node.mcu, sizeof(PieInputMCU));
+	node.mcu = NULL;
+	return true;
+}
+
+bool
+PieInputHub::quiet(void)
+{
+	shutdown();
+	bool done = true;
+	if (fLifecycle != NULL) { IOLockLock(fLifecycle); }
+	for (unsigned n = 0; n < fNodeCount; n++) { done = stopController(fNodes[n]) && done; }
+	if (fLifecycle != NULL) { IOLockUnlock(fLifecycle); }
+	return done;
+}
+
+void
+PieInputHub::watchControllers(void)
+{
+	for (unsigned n = 0; n < fNodeCount; n++) {
+		if (fNodes[n].phase == Ready && fNodes[n].mcu != NULL) { fNodes[n].mcu->setOpen(fOpen, fConsoleRegistered); }
+	}
 }
 
 void
@@ -323,6 +406,7 @@ PieInputHub::clearNodeEdges(Node &node)
 void
 PieInputHub::releaseNode(Node &node)
 {
+	stopController(node);
 	if (node.pins) { PieGPIOReleaseAll(node.consumer); node.pins = false; }
 	drainGPIO(node);
 	clearNodeEdges(node);
@@ -357,7 +441,7 @@ PieInputHub::startNode(IOService *provider)
 		return kIOReturnNotReady;
 	});
 	if (begin != kIOReturnSuccess) { IOLockUnlock(fLifecycle); return false; }
-	bool ready = setUp(*node);
+	bool ready = setUp(*node, provider);
 	IOReturn activation = fGate->runActionBlock(^IOReturn {
 		if (ready && !fStopping && !fSealed) {
 			node->phase = Ready;
@@ -515,18 +599,15 @@ PieInputHub::assemble(void)
 			continue;
 		}
 		started++;
-		if (node.kind == Joystick) {
-			for (unsigned a = 0; a < node.axisCount; a++) { fAxisOrder[fActiveAxes++] = node.axisBase + a; }
-			pad = true;
-		} else {
-			unsigned count = node.kind == GPIOKeys ? node.gpio.count : node.keys.count;
-			for (unsigned b = 0; b < count; b++) {
-				uint32_t code = node.kind == GPIOKeys ? node.gpio.buttons[b].code : node.keys.buttons[b].code;
-				if (pi_is_button(code)) { pad = true; }
-				else {
-					keys = true;
-					repeatKeys |= node.kind == GPIOKeys && node.gpio.autorepeat;
-				}
+		for (unsigned a = 0; a < node.axisCount; a++) { fAxisOrder[fActiveAxes++] = node.axisBase + a; }
+		pad |= node.axisCount != 0;
+		for (unsigned b = 0; b < keyCount(node); b++) {
+			uint32_t code = keyCode(node, b);
+			if (code == 0) { continue; }
+			if (pi_is_button(code)) { pad = true; }
+			else {
+				keys = true;
+				repeatKeys |= node.kind == GPIOKeys && node.gpio.autorepeat;
 			}
 		}
 	}
@@ -547,12 +628,13 @@ PieInputHub::assemble(void)
 		evdev_set_repeat_params(fKeysDevice, REP_PERIOD, 33);
 	}
 	if (fGamepad != NULL) { evdev_set_methods(fGamepad, this, &inputMethods); }
+	if (fGamepad != NULL) { evdev_set_flag(fGamepad, EVDEV_FLAG_MOTOR); }
 	for (unsigned n = 0; n < fNodeCount; n++) {
 		Node &node = fNodes[n];
-		if (node.phase != Ready || node.kind == Joystick) { continue; }
-		unsigned count = node.kind == GPIOKeys ? node.gpio.count : node.keys.count;
-		for (unsigned b = 0; b < count; b++) {
-			uint32_t code = node.kind == GPIOKeys ? node.gpio.buttons[b].code : node.keys.buttons[b].code;
+		if (node.phase != Ready) { continue; }
+		for (unsigned b = 0; b < keyCount(node); b++) {
+			uint32_t code = keyCode(node, b);
+			if (code == 0) { continue; }
 			struct evdev_dev *device = pi_is_button(code) ? fGamepad : fKeysDevice;
 			if (device != NULL) { evdev_support_event(device, EV_KEY); evdev_support_key(device, (uint16_t)code); }
 		}
@@ -561,7 +643,7 @@ PieInputHub::assemble(void)
 		Axis &axis = fAxes[fAxisOrder[a]];
 		uint32_t code = fNodes[axis.node].joy.axes[axis.local].code;
 		evdev_support_event(fGamepad, EV_ABS);
-		evdev_support_abs(fGamepad, (uint16_t)code, -32768, 32767, axis.fuzz, axis.flat, 0);
+		evdev_support_abs(fGamepad, (uint16_t)code, axis.trigger ? 0 : -32768, 32767, axis.fuzz, axis.flat, 0);
 	}
 	if (fGamepad != NULL) {
 		int error = evdev_register(fGamepad);
@@ -595,12 +677,13 @@ PieInputHub::assemble(void)
 		for (unsigned a = 0; a < fActiveAxes; a++) {
 			Axis &axis = fAxes[fAxisOrder[a]];
 			evdev_push_abs(fGamepad, (uint16_t)fNodes[axis.node].joy.axes[axis.local].code,
-			    pi_scale(&axis.calibration, axis.raw));
+			    scaled(axis));
 		}
 		evdev_sync(fGamepad);
 	}
 	registerControls();
 	configureSampler(false, mach_absolute_time() + PieInputInterval(50000));
+	watchControllers();
 	IOLog("pieinput: assembly closed, %u/%u nodes, %u axes, %u evdev devices\n", started, fNodeCount,
 	    fActiveAxes, (unsigned)fGamepadRegistered + fKeysRegistered + fConsoleRegistered);
 }
@@ -788,7 +871,7 @@ PieInputHub::sampled(const int32_t *raw, uint32_t mask, bool)
 			axis.raw = raw[i];
 			if (fGamepadRegistered) {
 				evdev_push_abs(fGamepad, (uint16_t)fNodes[axis.node].joy.axes[axis.local].code,
-				    pi_scale(&axis.calibration, axis.raw));
+				    scaled(axis));
 				axes = true;
 			}
 		} else {
@@ -798,17 +881,91 @@ PieInputHub::sampled(const int32_t *raw, uint32_t mask, bool)
 		}
 	}
 	if (axes) { evdev_sync(fGamepad); }
-	if (fAxisSlots != 0) {
-		uint64_t now = mach_absolute_time();
-		fRateCount++;
-		uint64_t span = PieInputNanoseconds(now - fRateStart);
-		if (span >= 1000000000ULL) {
-			fPollHz = (int32_t)(fRateCount * 1000000000ULL / span);
-			fRateStart = now;
-			fRateCount = 0;
-		}
-	}
+	if (fAxisSlots != 0) { countRate(); }
 	reportKeys();
+}
+
+void
+PieInputHub::countRate(void)
+{
+	uint64_t now = mach_absolute_time();
+	fRateCount++;
+	uint64_t span = PieInputNanoseconds(now - fRateStart);
+	if (span >= 1000000000ULL) {
+		fPollHz = (int32_t)(fRateCount * 1000000000ULL / span);
+		fRateStart = now;
+		fRateCount = 0;
+	}
+}
+
+void
+PieInputHub::mcuButtons(unsigned index, uint16_t buttons)
+{
+	fGate->runActionBlock(^IOReturn {
+		if (fStopping) { return kIOReturnSuccess; }
+		const Node &node = fNodes[index];
+		for (unsigned b = 0; b < node.buttonCount; b++) {
+			Button &button = fButtons[node.buttonBase + b];
+			button.value = button.config.code != 0 && ((buttons >> b) & 1) != 0;
+		}
+		reportKeys();
+		return kIOReturnSuccess;
+	});
+}
+
+void
+PieInputHub::mcuAxes(unsigned index, const uint16_t axes[PI_MCU_CHANNELS], unsigned known)
+{
+	fGate->runActionBlock(^IOReturn {
+		if (fStopping) { return kIOReturnSuccess; }
+		const Node &node = fNodes[index];
+		for (unsigned a = 0; a < node.axisCount; a++) {
+			Axis &axis = fAxes[node.axisBase + a];
+			unsigned channel = node.joy.axes[a].index;
+			if ((known & (1U << channel)) == 0) { continue; }
+			axis.raw = axes[channel];
+			if (fGamepadRegistered && node.phase == Ready) {
+				evdev_push_abs(fGamepad, (uint16_t)node.joy.axes[a].code, scaled(axis));
+			}
+		}
+		if (fGamepadRegistered && node.phase == Ready) { evdev_sync(fGamepad); }
+		countRate();
+		return kIOReturnSuccess;
+	});
+}
+
+void
+PieInputHub::mcuRest(unsigned index, unsigned channels)
+{
+	fGate->runActionBlock(^IOReturn {
+		if (fStopping) { return kIOReturnSuccess; }
+		const Node &node = fNodes[index];
+		bool shown = fGamepadRegistered && node.phase == Ready;
+		for (unsigned a = 0; a < node.axisCount; a++) {
+			if ((channels & (1U << node.joy.axes[a].index)) == 0) { continue; }
+			Axis &axis = fAxes[node.axisBase + a];
+			axis.raw = axis.trigger ? axis.calibration.min : axis.calibration.center;
+			if (shown) { evdev_push_abs(fGamepad, (uint16_t)node.joy.axes[a].code, scaled(axis)); }
+		}
+		if (shown) { evdev_sync(fGamepad); }
+		return kIOReturnSuccess;
+	});
+}
+
+void
+PieInputHub::mcuLost(unsigned index)
+{
+	mcuRest(index, ~0U);
+	mcuButtons(index, 0);
+}
+
+void
+PieInputHub::mcuTick(void)
+{
+	fGate->runActionBlock(^IOReturn {
+		if (!fStopping) { reportConsole(); }
+		return kIOReturnSuccess;
+	});
 }
 
 void
@@ -835,6 +992,7 @@ PieInputHub::configureSampler(bool open, uint64_t at)
 	if (open && fGamepadRegistered) {
 		for (unsigned a = 0; a < fActiveAxes && count < PI_SAMPLER_SLOTS; a++) {
 			const Axis &axis = fAxes[fAxisOrder[a]];
+			if (axis.adc == NULL) { continue; }
 			fSlots[count++] = { true, fAxisOrder[a], axis.adc, fNodes[axis.node].joy.axes[axis.local].route.channel };
 		}
 		fAxisSlots = count;
@@ -876,6 +1034,7 @@ PieInputHub::opened(bool open)
 		fRateCount = 0;
 		fRateStart = mach_absolute_time();
 		if (fSealed) { configureSampler(open, fRateStart + PieInputInterval(open ? 1 : 50000)); }
+		watchControllers();
 		return kIOReturnSuccess;
 	});
 	return result == kIOReturnSuccess || !open ? 0 : ENXIO;
@@ -914,14 +1073,21 @@ PieInputHub::registerControls(void)
 	addControl(children, "overruns", CTLTYPE_QUAD | CTLFLAG_RD, CTL_OVERRUNS, "QU");
 	addControl(children, "conversions", CTLTYPE_QUAD | CTLFLAG_RD, CTL_CONVERSIONS, "QU");
 	addControl(children, "checks", CTLTYPE_QUAD | CTLFLAG_RD, CTL_CHECKS, "QU");
-	const char *fields[] = { "min", "center", "max", "flat", "invert" };
+	bool controller = false;
+	for (unsigned n = 0; n < fNodeCount; n++) { controller |= fNodes[n].phase == Ready && fNodes[n].mcu != NULL; }
+	if (controller) {
+		addControl(children, "mcu_reports", CTLTYPE_QUAD | CTLFLAG_RD, CTL_MCU_REPORTS, "QU");
+		addControl(children, "mcu_errors", CTLTYPE_QUAD | CTLFLAG_RD, CTL_MCU_ERRORS, "QU");
+		addControl(children, "mcu_restarts", CTLTYPE_QUAD | CTLFLAG_RD, CTL_MCU_RESTARTS, "QU");
+	}
+	const char *fields[] = { "min", "center", "max", "flat", "invert", "trigger" };
 	for (unsigned a = 0; a < fActiveAxes; a++) {
 		char name[24];
 		snprintf(name, sizeof(name), "axis%u", a);
 		unsigned group = addControl(children, name, CTLTYPE_NODE | CTLFLAG_RD, -1, "N");
 		for (unsigned field = 0; field < AXIS_FIELDS; field++) {
 			addControl(&fControls[group].children, fields[field],
-			    CTLTYPE_INT | (field == AXIS_FLAT ? CTLFLAG_RD : CTLFLAG_RW),
+			    CTLTYPE_INT | (field == AXIS_FLAT || field == AXIS_TRIGGER ? CTLFLAG_RD : CTLFLAG_RW),
 			    CTL_AXIS + (int)(a * AXIS_FIELDS + field), "I");
 		}
 	}
@@ -947,7 +1113,8 @@ PieInputHub::control(int selector, struct sysctl_req *req)
 	int32_t requested = 0;
 	if (write) {
 		if (req->newlen != sizeof(requested)) { return EINVAL; }
-		if (selector != CTL_SETTLE && (selector < CTL_AXIS || (selector - CTL_AXIS) % AXIS_FIELDS == AXIS_FLAT)) {
+		if (selector != CTL_SETTLE && (selector < CTL_AXIS || (selector - CTL_AXIS) % AXIS_FIELDS == AXIS_FLAT ||
+		    (selector - CTL_AXIS) % AXIS_FIELDS == AXIS_TRIGGER)) {
 			return EPERM;
 		}
 		int error = SYSCTL_IN(req, &requested, sizeof(requested));
@@ -983,6 +1150,14 @@ PieInputHub::control(int selector, struct sysctl_req *req)
 			    selector == CTL_STEP_MAX ? fStepMaxNs : selector == CTL_OVERRUNS ? fSampler.overruns :
 			    selector == CTL_CONVERSIONS ? fSampler.conversions : fSampler.checks;
 			out->bytes = sizeof(out->quad);
+		} else if (selector >= CTL_MCU_REPORTS && selector <= CTL_MCU_RESTARTS) {
+			for (unsigned n = 0; n < fNodeCount; n++) {
+				if (fNodes[n].phase != Ready || fNodes[n].mcu == NULL) { continue; }
+				uint64_t values[3];
+				fNodes[n].mcu->statistics(&values[0], &values[1], &values[2]);
+				out->quad += values[selector - CTL_MCU_REPORTS];
+			}
+			out->bytes = sizeof(out->quad);
 		} else if (selector >= CTL_AXIS) {
 			unsigned a = (unsigned)(selector - CTL_AXIS) / AXIS_FIELDS;
 			unsigned field = (unsigned)(selector - CTL_AXIS) % AXIS_FIELDS;
@@ -1002,7 +1177,7 @@ PieInputHub::control(int selector, struct sysctl_req *req)
 				return kIOReturnSuccess;
 			}
 			int32_t *value = field == AXIS_MIN ? &next.min : field == AXIS_CENTER ? &next.center : &next.max;
-			out->scalar = field == AXIS_FLAT ? axis.flat : *value;
+			out->scalar = field == AXIS_FLAT ? axis.flat : field == AXIS_TRIGGER ? axis.trigger : *value;
 			if (write) {
 				*value = requested;
 				uint32_t limit = fNodes[axis.node].joy.axes[axis.local].route.raw_max;
@@ -1036,6 +1211,7 @@ PieInputHub::shutdown(void)
 	unsigned consumers = 0, lines = 0;
 	for (unsigned n = 0; n < fNodeCount; n++) {
 		Node &node = fNodes[n];
+		stopController(node);
 		if (node.pins) {
 			PieGPIOReleaseAll(node.consumer);
 			node.pins = false;
@@ -1127,12 +1303,20 @@ PieInputNode::stop(IOService *provider)
 extern "C" kern_return_t
 pieinput_start(kmod_info_t *, void *)
 {
+	gPieInputLightsLock = IOLockAlloc();
 	gPieInputHub = (PieInputHub *)IOMallocZero(sizeof(PieInputHub));
-	if (gPieInputHub == NULL) { return KERN_RESOURCE_SHORTAGE; }
+	if (gPieInputHub == NULL || gPieInputLightsLock == NULL) {
+		if (gPieInputHub != NULL) { IOFree(gPieInputHub, sizeof(PieInputHub)); }
+		gPieInputHub = NULL;
+		if (gPieInputLightsLock != NULL) { IOLockFree(gPieInputLightsLock); gPieInputLightsLock = NULL; }
+		return KERN_RESOURCE_SHORTAGE;
+	}
 	if (!gPieInputHub->init()) {
 		gPieInputHub->free();
 		IOFree(gPieInputHub, sizeof(PieInputHub));
 		gPieInputHub = NULL;
+		IOLockFree(gPieInputLightsLock);
+		gPieInputLightsLock = NULL;
 		return KERN_FAILURE;
 	}
 	return KERN_SUCCESS;
@@ -1142,10 +1326,12 @@ extern "C" kern_return_t
 pieinput_stop(kmod_info_t *, void *)
 {
 	if (gPieInputHub != NULL) {
-		if (gPieInputHub->bindings() != 0) { return KERN_FAILURE; }
+		if (gPieInputHub->bindings() != 0 || !gPieInputHub->quiet()) { return KERN_FAILURE; }
 		gPieInputHub->free();
 		IOFree(gPieInputHub, sizeof(PieInputHub));
 		gPieInputHub = NULL;
+		IOLockFree(gPieInputLightsLock);
+		gPieInputLightsLock = NULL;
 	}
 	return KERN_SUCCESS;
 }

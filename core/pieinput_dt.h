@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "pieinput_mcu.h"
 
 #define PI_MAX_BUTTONS 64
 #define PI_MAX_AXES 16
@@ -58,6 +59,7 @@ struct pi_adc_route {
 
 struct pi_axis_spec {
 	uint32_t index, code, min, max, flat, fuzz;
+	int trigger;
 	struct pi_adc_route route;
 };
 
@@ -66,6 +68,15 @@ struct pi_joystick {
 	struct pi_axis_spec axes[PI_MAX_AXES];
 	unsigned output_count;
 	struct { uint8_t cells[16]; uint32_t value; } outputs[PI_MAX_AXES];
+};
+
+#define PI_MCU_POWER 4
+
+struct pi_mcu {
+	unsigned button_count, power_count;
+	uint32_t codes[PI_MCU_BUTTONS];
+	uint8_t power[PI_MCU_POWER][16], boot[2][16], reset[16];
+	uint8_t buttons_ready[16], axes_ready[16];
 };
 
 struct pi_saradc {
@@ -439,6 +450,48 @@ pi_parse_joystick_outputs(const struct pi_dt *dt, pi_node n, struct pi_joystick 
 }
 
 static inline int
+pi_parse_axis(const struct pi_dt *dt, pi_node child, unsigned channels, struct pi_joystick *out)
+{
+	if (out->count == PI_MAX_AXES) { return PI_DT_CAPACITY; }
+	struct pi_axis_spec *axis = &out->axes[out->count];
+	if (!pi_axis_index(dt, child, &axis->index) || !pi_cell(dt, child, "linux,code", &axis->code)) {
+		return PI_DT_PROPERTY;
+	}
+	if (axis->index >= channels || axis->code >= 0x40) { return PI_DT_RANGE; }
+	size_t len;
+	const uint8_t *range = pi_property(dt, child, "abs-range", &len);
+	if (range == NULL || len != 8) { return PI_DT_PROPERTY; }
+	axis->min = pi_be32(range);
+	axis->max = pi_be32(range + 4);
+	axis->flat = 0;
+	axis->fuzz = 0;
+	if (pi_property(dt, child, "abs-flat", &len) != NULL && !pi_cell(dt, child, "abs-flat", &axis->flat)) {
+		return PI_DT_PROPERTY;
+	}
+	if (pi_property(dt, child, "abs-fuzz", &len) != NULL && !pi_cell(dt, child, "abs-fuzz", &axis->fuzz)) {
+		return PI_DT_PROPERTY;
+	}
+	axis->trigger = pi_property(dt, child, "pie,trigger", &len) != NULL;
+	uint32_t span = axis->min > axis->max ? axis->min - axis->max : axis->max - axis->min;
+	if (span < 3 || axis->flat >= span || axis->fuzz >= span) { return PI_DT_RANGE; }
+	for (unsigned j = 0; j < out->count; j++) {
+		if (out->axes[j].code == axis->code || out->axes[j].index == axis->index) { return PI_DT_DUPLICATE; }
+	}
+	return PI_DT_OK;
+}
+
+static inline void
+pi_sort_axes(struct pi_joystick *out)
+{
+	for (unsigned i = 1; i < out->count; i++) {
+		struct pi_axis_spec axis = out->axes[i];
+		unsigned j = i;
+		while (j != 0 && out->axes[j - 1].index > axis.index) { out->axes[j] = out->axes[j - 1]; j--; }
+		out->axes[j] = axis;
+	}
+}
+
+static inline int
 pi_parse_joystick(const struct pi_dt *dt, pi_node n, struct pi_joystick *out)
 {
 	memset(out, 0, sizeof(*out));
@@ -454,43 +507,17 @@ pi_parse_joystick(const struct pi_dt *dt, pi_node n, struct pi_joystick *out)
 		pi_node child = dt->child(dt->context, n, i);
 		if (child == 0) { break; }
 		if (!pi_enabled(dt, child)) { continue; }
-		if (out->count == PI_MAX_AXES) { return PI_DT_CAPACITY; }
-		unsigned a = out->count;
-		if (!pi_axis_index(dt, child, &out->axes[a].index) || !pi_cell(dt, child, "linux,code", &out->axes[a].code)) {
-			return PI_DT_PROPERTY;
-		}
-		uint32_t index = out->axes[a].index;
-		if (index >= count || out->axes[a].code >= 0x40) { return PI_DT_RANGE; }
-		const uint8_t *range = pi_property(dt, child, "abs-range", &len);
-		if (range == NULL || len != 8) { return PI_DT_PROPERTY; }
-		out->axes[a].min = pi_be32(range);
-		out->axes[a].max = pi_be32(range + 4);
-		out->axes[a].flat = 0;
-		out->axes[a].fuzz = 0;
-		if (pi_property(dt, child, "abs-flat", &len) != NULL &&
-		    !pi_cell(dt, child, "abs-flat", &out->axes[a].flat)) { return PI_DT_PROPERTY; }
-		if (pi_property(dt, child, "abs-fuzz", &len) != NULL &&
-		    !pi_cell(dt, child, "abs-fuzz", &out->axes[a].fuzz)) { return PI_DT_PROPERTY; }
-		uint32_t min = out->axes[a].min, max = out->axes[a].max, span = min > max ? min - max : max - min;
-		if (span < 3 || out->axes[a].flat >= span || out->axes[a].fuzz >= span) {
-			return PI_DT_RANGE;
-		}
-		for (unsigned j = 0; j < a; j++) {
-			if (out->axes[j].code == out->axes[a].code || out->axes[j].index == index) { return PI_DT_DUPLICATE; }
-		}
-		int error = pi_parse_route(dt, pi_be32(channels + index * 8), pi_be32(channels + index * 8 + 4),
-		    &out->axes[a].route);
+		int error = pi_parse_axis(dt, child, count, out);
 		if (error != 0) { return error; }
-		if (min > out->axes[a].route.raw_max || max > out->axes[a].route.raw_max) { return PI_DT_RANGE; }
+		struct pi_axis_spec *axis = &out->axes[out->count];
+		error = pi_parse_route(dt, pi_be32(channels + axis->index * 8), pi_be32(channels + axis->index * 8 + 4),
+		    &axis->route);
+		if (error != 0) { return error; }
+		if (axis->min > axis->route.raw_max || axis->max > axis->route.raw_max) { return PI_DT_RANGE; }
 		out->count++;
 	}
 	if (out->count != count) { return PI_DT_PROPERTY; }
-	for (unsigned i = 1; i < out->count; i++) {
-		struct pi_axis_spec axis = out->axes[i];
-		unsigned j = i;
-		while (j != 0 && out->axes[j - 1].index > axis.index) { out->axes[j] = out->axes[j - 1]; j--; }
-		out->axes[j] = axis;
-	}
+	pi_sort_axes(out);
 	return PI_DT_OK;
 }
 
@@ -571,6 +598,90 @@ pi_parse_saradc(const struct pi_dt *dt, pi_node n, struct pi_saradc *out)
 	if (p == NULL || len != (dt->native ? 4U : 12U)) { return PI_DT_PROPERTY; }
 	if (!dt->native && (pi_be32(p) != 0 || pi_be32(p + 8) != 4)) { return PI_DT_RANGE; }
 	out->interrupt_id = dt->native ? pi_le32(p) : pi_be32(p + 4) + 32;
+	return PI_DT_OK;
+}
+
+static inline int
+pi_gpio_list(const struct pi_dt *dt, pi_node n, const char *key, unsigned least, unsigned most,
+    uint8_t (*cells)[16], unsigned *count)
+{
+	size_t len;
+	const uint8_t *p = pi_property(dt, n, key, &len);
+	*count = 0;
+	for (size_t at = 0; p != NULL && at < len;) {
+		unsigned bytes = pi_gpio_bytes(dt, p + at, len - at);
+		if (bytes == 0) { return PI_DT_PROVIDER; }
+		if (bytes > len - at) { return PI_DT_PROPERTY; }
+		if (*count == most) { return PI_DT_CAPACITY; }
+		int error = pi_gpio_spec(dt, p + at, bytes);
+		if (error != 0) { return error; }
+		memcpy(cells[(*count)++], p + at, bytes);
+		at += bytes;
+	}
+	return *count >= least ? PI_DT_OK : PI_DT_PROPERTY;
+}
+
+static inline int
+pi_mcu_lines(const struct pi_dt *dt, const struct pi_mcu *mcu)
+{
+	const uint8_t *lines[PI_MCU_POWER + 5];
+	unsigned count = 0;
+	for (unsigned i = 0; i < mcu->power_count; i++) { lines[count++] = mcu->power[i]; }
+	lines[count++] = mcu->boot[0];
+	lines[count++] = mcu->boot[1];
+	lines[count++] = mcu->reset;
+	unsigned outputs = count;
+	lines[count++] = mcu->buttons_ready;
+	lines[count++] = mcu->axes_ready;
+	for (unsigned i = 0; i < count; i++) {
+		unsigned number = pi_gpio_bytes(dt, lines[i], 16) - 4;
+		if (i < outputs && pi_be32(lines[i] + number) != 0) { return PI_DT_RANGE; }
+		for (unsigned j = 0; j < i; j++) {
+			if (memcmp(lines[i], lines[j], number) == 0) { return PI_DT_DUPLICATE; }
+		}
+	}
+	return PI_DT_OK;
+}
+
+static inline int
+pi_parse_mcu(const struct pi_dt *dt, pi_node n, struct pi_mcu *out, struct pi_joystick *axes)
+{
+	memset(out, 0, sizeof(*out));
+	memset(axes, 0, sizeof(*axes));
+	int error = pi_validate_pinctrl(dt, n);
+	if (error != 0) { return error; }
+	unsigned count;
+	uint8_t ready[2][16] = { { 0 } };
+	if ((error = pi_gpio_list(dt, n, "power-gpios", 1, PI_MCU_POWER, out->power, &out->power_count)) != 0 ||
+	    (error = pi_gpio_list(dt, n, "boot-gpios", 2, 2, out->boot, &count)) != 0 ||
+	    (error = pi_gpio_list(dt, n, "reset-gpios", 1, 1, &out->reset, &count)) != 0 ||
+	    (error = pi_gpio_list(dt, n, "ready-gpios", 2, 2, ready, &count)) != 0) { return error; }
+	memcpy(out->buttons_ready, ready[0], sizeof(ready[0]));
+	memcpy(out->axes_ready, ready[1], sizeof(ready[1]));
+	if ((error = pi_mcu_lines(dt, out)) != 0) { return error; }
+	size_t len;
+	const uint8_t *codes = pi_property(dt, n, "linux,keycodes", &len);
+	if (codes == NULL || len == 0 || len % 4 != 0) { return PI_DT_PROPERTY; }
+	if (len / 4 > PI_MCU_BUTTONS) { return PI_DT_CAPACITY; }
+	out->button_count = (unsigned)(len / 4);
+	for (unsigned i = 0; i < out->button_count; i++) {
+		out->codes[i] = pi_be32(codes + 4 * i);
+		if (out->codes[i] > 0x2ff) { return PI_DT_RANGE; }
+		for (unsigned j = 0; j < i && out->codes[i] != 0; j++) {
+			if (out->codes[j] == out->codes[i]) { return PI_DT_DUPLICATE; }
+		}
+	}
+	for (unsigned i = 0; ; i++) {
+		pi_node child = dt->child(dt->context, n, i);
+		if (child == 0) { break; }
+		if (!pi_enabled(dt, child)) { continue; }
+		if ((error = pi_parse_axis(dt, child, PI_MCU_CHANNELS, axes)) != 0) { return error; }
+		struct pi_axis_spec *axis = &axes->axes[axes->count];
+		axis->route.raw_max = PI_MCU_RAW_MAX;
+		if (axis->min > PI_MCU_RAW_MAX || axis->max > PI_MCU_RAW_MAX) { return PI_DT_RANGE; }
+		axes->count++;
+	}
+	pi_sort_axes(axes);
 	return PI_DT_OK;
 }
 

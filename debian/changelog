@@ -1,3 +1,20 @@
+pieinput (4) blueberry-pie-os; urgency=medium
+
+  * Read the MANGMI Air X Pro's buttons, sticks and triggers from its
+    controller on SPI. L2 and R2 are axes from 0 to 32767. joycal and
+    gamepadtest know them.
+  * Vibration for programs on boards whose kernel drives a motor.
+    gamepadtest -r tries it.
+  * The lights around the Air X Pro's sticks show the colours in
+    hw.lights.left and hw.lights.right. They are dark at start.
+  * gamepadtest also finds volume buttons on the kernel's own device, and a
+    Back button.
+  * Need kernel 12377.121.6+pie31. Its I2C and SPI calls are used here.
+    With an older kernel the extension does not load, and no board has
+    buttons. Go back to both packages together.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Mon, 28 Dec 2026 07:25:52 +0000
+
 pieinput (3) blueberry-pie-os; urgency=medium
 
   * Read the Anbernic RG40XX H sticks through the H616 GPADC and its

@@ -35,6 +35,20 @@
 			<key>IOProviderClass</key><string>IOPlatformDevice</string>
 			<key>IONameMatch</key><string>adc-joystick</string>
 		</dict>
+		<key>Air X Pro Gamepad</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>com.blueberrypieos.iokit.pieinput</string>
+			<key>IOClass</key><string>PieInputNode</string>
+			<key>IOProviderClass</key><string>IOPlatformDevice</string>
+			<key>IONameMatch</key><string>mangmi,air-x-pro-gamepad</string>
+		</dict>
+		<key>AW20036 Lights</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>com.blueberrypieos.iokit.pieinput</string>
+			<key>IOClass</key><string>PieInputLights</string>
+			<key>IOProviderClass</key><string>IOPlatformDevice</string>
+			<key>IONameMatch</key><string>awinic,aw20036</string>
+		</dict>
 		<key>RK3568 SARADC</key>
 		<dict>
 			<key>CFBundleIdentifier</key><string>com.blueberrypieos.iokit.pieinput</string>

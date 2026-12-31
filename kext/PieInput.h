@@ -25,7 +25,7 @@
 
 #define PI_TREE_NODES 2048
 #define PI_INPUT_NODES 16
-#define PI_INPUT_OIDS (12 + 6 * PI_MAX_AXES)
+#define PI_INPUT_OIDS (15 + 7 * PI_MAX_AXES)
 #define PI_ADC_HANDLE "PieInputADCHandle"
 
 uint64_t PieInputInterval(uint32_t us);
@@ -109,6 +109,52 @@ private:
 	void writeReg(unsigned, uint32_t);
 };
 
+class PieInputHub;
+
+class PieInputMCU
+{
+public:
+	bool start(PieInputHub *hub, unsigned node, IOService *device, const struct pi_mcu *config, const char *consumer);
+	bool stop(void);
+	void setOpen(bool open, bool watch);
+	void statistics(uint64_t *reports, uint64_t *errors, uint64_t *restarts);
+private:
+	PieInputHub *fHub;
+	IOService *fDevice;
+	const struct pi_mcu *fConfig;
+	const char *fConsumer;
+	unsigned fNode;
+	IOLock *fLock;
+	bool fQuit, fRunning, fOpen, fWatch, fButtonsReady, fAxesReady;
+	uint64_t fReports, fErrors, fRestarts;
+	struct Ready {
+		IOService *controller;
+		uint32_t line;
+		bool activeLow;
+	} fLines[2];
+	uint16_t fButtons, fAxes[PI_MCU_CHANNELS];
+	unsigned fKnown, fBad, fResting, fTold;
+	uint64_t fBadAt[PI_MCU_CHANNELS], fWaitNs;
+	bool setLine(const uint8_t *cells, bool value);
+	bool powerOn(void);
+	int begin(void);
+	void count(uint64_t *counter);
+	bool watchLine(Ready &, const uint8_t *cells, PieGPIOEdgeFn);
+	bool lineActive(const Ready &);
+	bool releaseLines(void);
+	bool readButtons(void);
+	void restChannels(unsigned known);
+	bool readAxes(void);
+	void run(void);
+	static void threadEntry(void *, wait_result_t);
+	static void buttonsEdge(void *, uint32_t, bool);
+	static void axesEdge(void *, uint32_t, bool);
+	static int write(void *, uint16_t);
+	static int read(void *, uint16_t *);
+	static void pause(void *, unsigned);
+	static const struct pi_mcu_ops ops;
+};
+
 class PieInputHub
 {
 public:
@@ -124,8 +170,14 @@ public:
 	bool describeGPADC(uint32_t, struct pi_gpadc *);
 	bool addADC(PieInputADC *);
 	void removeADC(PieInputADC *);
+	void mcuButtons(unsigned node, uint16_t buttons);
+	void mcuAxes(unsigned node, const uint16_t axes[PI_MCU_CHANNELS], unsigned known);
+	void mcuRest(unsigned node, unsigned channels);
+	void mcuLost(unsigned node);
+	void mcuTick(void);
+	bool quiet(void);
 private:
-	enum Kind { GPIOKeys, ADCKeys, Joystick };
+	enum Kind { GPIOKeys, ADCKeys, Joystick, Controller };
 	enum Phase { Pending, Starting, Ready, Failed, Stopped };
 #ifdef kPieGPIOGetWriter
 	struct MuxWriter {
@@ -143,6 +195,8 @@ private:
 		struct pi_gpio_keys gpio;
 		struct pi_adc_keys keys;
 		struct pi_joystick joy;
+		struct pi_mcu mcuConfig;
+		PieInputMCU *mcu;
 		unsigned buttonBase, axisBase, buttonCount, axisCount;
 		struct pi_mux_line muxLines[2 * PI_MAX_AXES];
 		IOService *muxControllers[2 * PI_MAX_AXES];
@@ -175,7 +229,7 @@ private:
 		PieInputADC *adc;
 		struct pi_calibration calibration;
 		int32_t raw, flat, fuzz;
-		bool treeInverse;
+		bool treeInverse, trigger;
 	};
 	struct Slot {
 		bool axis;
@@ -220,7 +274,14 @@ private:
 	Control fControls[PI_INPUT_OIDS];
 	unsigned fControlCount;
 	bool collect(void);
-	bool setUp(Node &);
+	bool setUp(Node &, IOService *);
+	unsigned keyCount(const Node &);
+	uint32_t keyCode(const Node &, unsigned);
+	static int32_t scaled(const Axis &);
+	void calibrate(const Node &, unsigned);
+	void countRate(void);
+	void watchControllers(void);
+	bool stopController(Node &);
 	static IOReturn readButton(Button &, bool *);
 	void releaseNode(Node &);
 	void clearNodeEdges(Node &);
@@ -260,6 +321,7 @@ private:
 };
 
 extern PieInputHub *gPieInputHub;
+extern IOLock *gPieInputLightsLock;
 
 class PieInputNode : public IOService
 {

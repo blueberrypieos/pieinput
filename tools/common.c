@@ -48,7 +48,7 @@ event_order(const struct dirent **a, const struct dirent **b)
 }
 
 static int
-scan_devices(unsigned product, int listing)
+scan_devices(unsigned product, const char *wanted, int listing)
 {
 	struct dirent **entries = NULL;
 	int count = scandir("/dev/input", &entries, event_filter, event_order);
@@ -57,7 +57,8 @@ scan_devices(unsigned product, int listing)
 	for (int i = 0; i < count; i++) {
 		char path[512], name[256] = { 0 };
 		int len = snprintf(path, sizeof(path), "/dev/input/%s", entries[i]->d_name);
-		int fd = len > 0 && (size_t)len < sizeof(path) ? open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
+		int fd = len > 0 && (size_t)len < sizeof(path) ? open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC) : -1;
+		if (fd < 0 && len > 0 && (size_t)len < sizeof(path)) { fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); }
 		if (fd < 0) {
 			if (listing) { fprintf(stderr, "%s: %s\n", path, strerror(errno)); failed = 1; }
 		} else {
@@ -89,7 +90,8 @@ scan_devices(unsigned product, int listing)
 						    abs.minimum, abs.maximum, abs.value, abs.flat, abs.fuzz);
 					}
 				}
-			} else if (id.bustype == BUS_HOST && id.vendor == PI_VENDOR && id.product == product) {
+			} else if (id.bustype == BUS_HOST && (wanted != NULL ? strncmp(name, wanted, sizeof(name)) == 0 :
+			    id.vendor == PI_VENDOR && id.product == product)) {
 				matches++;
 				if (found == -1) { found = fd; fd = -1; }
 			}
@@ -110,13 +112,19 @@ scan_devices(unsigned product, int listing)
 int
 pi_open_device(unsigned product)
 {
-	return scan_devices(product, 0);
+	return scan_devices(product, NULL, 0);
+}
+
+int
+pi_open_named(const char *name)
+{
+	return scan_devices(0, name, 0);
 }
 
 int
 pi_list_devices(void)
 {
-	return scan_devices(0, 1);
+	return scan_devices(0, NULL, 1);
 }
 
 int
@@ -185,6 +193,14 @@ int
 pi_set_invert(unsigned axis, int32_t invert)
 {
 	return pi_write_axis(axis, "invert", invert);
+}
+
+int
+pi_read_trigger(unsigned axis, int32_t *trigger)
+{
+	if (read_axis(axis, "trigger", trigger) == 0) { return 0; }
+	*trigger = 0;
+	return errno == ENOENT ? 0 : -1;
 }
 
 int
@@ -273,6 +289,8 @@ pi_axis_name(unsigned c)
 	switch (c) {
 	case ABS_X: return "ABS_X";
 	case ABS_Y: return "ABS_Y";
+	case ABS_Z: return "ABS_Z";
+	case ABS_RZ: return "ABS_RZ";
 	case ABS_RX: return "ABS_RX";
 	case ABS_RY: return "ABS_RY";
 	default: return "ABS";

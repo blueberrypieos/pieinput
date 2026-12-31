@@ -218,6 +218,14 @@ pi_read_invert(unsigned axis, int32_t *invert)
 }
 
 int
+pi_read_trigger(unsigned axis, int32_t *trigger)
+{
+	(void)axis;
+	*trigger = 0;
+	return 0;
+}
+
+int
 pi_set_invert(unsigned axis, int32_t invert)
 {
 	inverts++;
