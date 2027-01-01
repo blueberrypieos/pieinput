@@ -21,7 +21,7 @@ SDKDIR := $(O)/sdk
 TOOL_FLAGS = $(CFLAGS) -isysroot $(SDKDIR) -std=gnu11 -Wall -Wextra -Werror
 TOOLS := gamepadtest joycal
 HEADERS := $(wildcard core/*.h) tools/common.h
-KEXT_SOURCES := PieInput.cpp PieInputTree.cpp PieInputSARADC.cpp PieInputGPADC.cpp PieInputMCU.cpp PieInputLights.cpp
+KEXT_SOURCES := PieInput.cpp PieInputTree.cpp PieInputSARADC.cpp PieInputGPADC.cpp PieInputUART.cpp PieInputMCU.cpp PieInputLights.cpp
 KEXT_WARNINGS := -Wall -Wextra -Werror -Wno-inconsistent-missing-override -Wno-unused-parameter
 
 all: tools kext

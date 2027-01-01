@@ -1,6 +1,6 @@
 .\" SPDX-License-Identifier: BSD-2-Clause
 .\" Copyright (c) 2026 The Blueberry Pie OS Authors
-.TH JOYCAL 1 "28 December 2026" "pieinput 4"
+.TH JOYCAL 1 "1 January 2027" "pieinput 5"
 .SH NAME
 joycal \- calibrate PIE gamepad axes
 .SH SYNOPSIS
@@ -25,6 +25,15 @@ and saved atomically in
 .BR /etc/pie/gamepad.conf .
 If applying or saving fails, the program attempts to restore the old values.
 Applying and saving calibration require root.
+.PP
+The Miyoo Flip V2 uses the device tree for all four axis directions
+and ranges.
+It needs no board file.
+Leave the sticks at rest when the driver starts so it can capture
+each centre.
+Run
+.B joycal
+to save a calibration for that unit.
 .SH OPTIONS
 .TP
 .B \-a
@@ -56,7 +65,8 @@ This option does not require root.
 One setting per line, in the form
 .BR axis0.min=1023 .
 Each axis needs min, center and max.
-The values use raw ADC units. RK3566 uses 0 through 1023.
+The values use raw units. RK3566 SARADC uses 0 through 1023.
+Flip UART axes use 0 through 255.
 H616 GPADC samples use 0 through 4095. Its device tree can use 4096 as an endpoint.
 An inverted axis has min greater than max.
 Unknown, duplicate or incomplete settings are rejected.

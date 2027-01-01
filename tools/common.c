@@ -69,6 +69,7 @@ scan_devices(unsigned product, const char *wanted, int listing)
 				name[sizeof(name) - 1] = 0;
 				printf("%s: %s\n  ID %04x:%04x:%04x:%04x\n", path, name, id.bustype, id.vendor, id.product, id.version);
 				uint8_t keys[PI_BITS(KEY_CNT)] = { 0 }, axes[PI_BITS(ABS_CNT)] = { 0 }, events[PI_BITS(EV_CNT)] = { 0 };
+				uint8_t switches[PI_BITS(SW_CNT)] = { 0 }, switch_state[PI_BITS(SW_CNT)] = { 0 };
 				if (ioctl(fd, EVIOCGBIT(0, sizeof(events)), events) < 0 ||
 				    ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) < 0 ||
 				    ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(axes)), axes) < 0) {
@@ -82,6 +83,21 @@ scan_devices(unsigned product, const char *wanted, int listing)
 						if (pi_bit(keys, c)) { printf(" %s[%u]", pi_key_name(c), c); }
 					}
 					putchar('\n');
+					if (pi_bit(events, EV_SW)) {
+						if (ioctl(fd, EVIOCGBIT(EV_SW, sizeof(switches)), switches) < 0 ||
+						    ioctl(fd, EVIOCGSW(sizeof(switch_state)), switch_state) < 0) {
+							fprintf(stderr, "%s: cannot read switches\n", path);
+							failed = 1;
+						} else {
+							printf("  switches:");
+							for (unsigned c = 0; c < SW_CNT; c++) {
+								if (pi_bit(switches, c)) {
+									printf(" %s[%u]=%d", c == SW_LID ? "SW_LID" : "SW", c, pi_bit(switch_state, c));
+								}
+							}
+							putchar('\n');
+						}
+					}
 					for (unsigned c = 0; c < ABS_CNT; c++) {
 						if (!pi_bit(axes, c)) { continue; }
 						struct input_absinfo abs;

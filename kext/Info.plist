@@ -9,8 +9,8 @@
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>CFBundleName</key><string>pieinput</string>
 	<key>CFBundlePackageType</key><string>KEXT</string>
-	<key>CFBundleShortVersionString</key><string>3.0</string>
-	<key>CFBundleVersion</key><string>3.0</string>
+	<key>CFBundleShortVersionString</key><string>5.0</string>
+	<key>CFBundleVersion</key><string>5.0</string>
 	<key>OSBundleCompatibleVersion</key><string>1.0</string>
 	<key>IOKitPersonalities</key>
 	<dict>
@@ -55,6 +55,13 @@
 			<key>IOClass</key><string>PieInputSARADC</string>
 			<key>IOProviderClass</key><string>IOPlatformDevice</string>
 			<key>IONameMatch</key><string>rockchip,rk3568-saradc</string>
+		</dict>
+		<key>Flip UART Sticks</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>com.blueberrypieos.iokit.pieinput</string>
+			<key>IOClass</key><string>PieInputUART</string>
+			<key>IOProviderClass</key><string>IOPlatformDevice</string>
+			<key>IONameMatch</key><string>rockchip,rk3568-uart</string>
 		</dict>
 		<key>H616 GPADC</key>
 		<dict>

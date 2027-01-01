@@ -3,7 +3,8 @@
 pieinput.kext turns device-tree buttons and analogue sticks into evdev input
 devices for PIE. It matches gpio-keys, adc-keys, adc-joystick,
 rockchip,rk3568-saradc, allwinner,sun50i-h616-gpadc, mangmi,air-x-pro-gamepad
-and awinic,aw20036. GPIO access uses piegpio.
+and awinic,aw20036. It also matches UART1 with an enabled
+`miyoo,flip-sticks` child. GPIO access uses piegpio.
 
 ## Build and install
 
@@ -31,7 +32,7 @@ node. Failed or late nodes are omitted and logged. Capabilities stay fixed
 until the kext is reloaded. Stopping a contributing node stops the group.
 
 - `<DT model> Gamepad` combines BTN codes and absolute axes.
-- `<DT model> Keys` combines KEY codes.
+- `<DT model> Keys` combines KEY codes and EV_SW switches.
 - `<DT model> Console Keys` exists when `pieinput.console=1` is set and
   a gamepad registered. The d-pad gives arrows. A gives Enter, B gives
   Backspace and Start gives Tab. Select with A gives Ctrl-C. Grabbing
@@ -48,7 +49,9 @@ no newer edge arrived. Sticks are sampled at a target 250 cycles per second
 while the gamepad is open. ADC keys are sampled every 50 ms while it is closed.
 Reports use evdev's change and fuzz filtering.
 The Keys device supports software repeat when a contributing gpio-keys
-node has `autorepeat`.
+node has `autorepeat` and supplies a key. A GPIO child defaults to EV_KEY.
+A `linux,input-type` of 5 selects EV_SW. Switch codes run from 0 through
+SW_MAX. A key and a switch may share a number. Switches never repeat.
 ADC keys select the nearest press threshold or keyup voltage. A change
 needs to pass their midpoint by 5% of the gap. Only one key on each ADC
 channel is selected at a time.
@@ -63,6 +66,61 @@ line and flags. The kernel resolves the shared provider handle to its bank.
 On the RG40XX H, joystick pinctrl owns PI0. The driver drives it high before
 sampling. An explicit pinctrl output-low or output-high overrides that default.
 The active-low mux select lines are PI1 and PI2.
+
+## Miyoo Flip V2
+
+The sticks and the lid need the Flip's device tree from rk3566-firmware
+1.26+git20260626.3e288fe.1+ds1-2 or newer.
+
+The lid switch on GPIO0 PC6 is active low. The Keys device reports SW_LID
+at start and on changes. Zero means open and one means closed.
+
+The sticks send six bytes per frame on UART1, `ff Y X RY RX fe`. Slots 0
+through 3 follow that order. Either marker can occur inside the four data
+bytes. A partial frame waits for the next read. A bad end byte leaves any
+overlapping start in place. A framing error, a parity error or a break
+drops the byte and the partial frame. An overrun also clears the FIFO. Only a complete frame changes the
+four axes.
+
+The reader binds to the UART parent of `miyoo,flip-sticks`. It checks the
+register layout, the mapping at 0xfe650000, the speed of 9600 and four
+distinct channels and ABS codes. It selects the M0 pins and the 24 MHz
+clock. It resets the UART and checks the divisor of 156 and 8N1 by reading
+them back. It retries failed setup for up to 10 ms. A verified setup
+succeeds even if it finished late. Failure and stop reset the UART and
+restore the clock and route settings.
+
+Each poll takes at most 64 bytes without waiting. The work loop drains
+the FIFO every 4 ms with the gamepad open and every 16 ms while closed
+or waiting for other nodes. The FIFO takes about 67 ms to fill. A long
+stall can still lose data. These read-only 64-bit totals appear only when
+the UART reader starts. `hw.pieinput.poll_hz` counts polls on the Flip, also
+without data. A growing `uart_good_frames` shows that the sticks send.
+
+| Sysctl | Meaning |
+| --- | --- |
+| `hw.pieinput.uart_overruns` | FIFO overruns observed |
+| `hw.pieinput.uart_framing_errors` | Framing errors observed |
+| `hw.pieinput.uart_broken_frames` | Bad end bytes and discarded partial frames |
+| `hw.pieinput.uart_good_frames` | Complete frames accepted |
+
+UART values run from 0 through 255. All four axes follow their DT
+directions, so the Flip needs no board file. The current DT gives a range
+of 40 through 215 and a flat of 4 raw units, which scales to 1498.
+Each unit keeps its own startup centres unless you apply a calibration
+saved with `joycal`.
+
+Leave both sticks at rest when the driver starts. It waits up to 250 ms
+for the first frame outside the work loop. For each axis it takes a value
+in the middle third as the centre. With the current DT that is 99 through
+156. Otherwise it uses the midpoint of 127. A partly held stick can set
+a false centre. Releasing it does not reset the centre.
+
+Even a silent controller registers all four axes. They rest at the current
+centres until data arrives. A late first frame can set a centre only within
+the raw DT flat of the midpoint, currently 123 through 131. A min, center
+or max write cancels that capture for the axis. Later frames never change
+the centres.
 
 ## MANGMI Air X Pro
 
@@ -148,7 +206,7 @@ DT range falls back to its midpoint. Axis slots follow DT channel indices.
 For the RG353V, slots 0 through 3 are X, RX, Y and RY.
 For the RG40XX H, they are X, Y, RX and RY. Its GPADC supplies twelve-bit
 raw values from 0 through 4095. The DT endpoint 4096 is kept for scaling.
-RK3566 axes retain their ten-bit limit of 1023.
+RK3566 SARADC axes retain their ten-bit limit of 1023.
 
 | Sysctl | Access | Meaning |
 | --- | --- | --- |
@@ -178,8 +236,8 @@ It is 100 microseconds on the RG353V. With several contributing muxes, the
 default is their largest delay. The sysctl overrides the shared poll delay.
 Initial centre capture uses each mux's own DT delay.
 
-Sampling never waits on the CPU. While the gamepad is open, a cycle starts
-every 4 ms. ADC keys alone are sampled every 50 ms. Each axis in turn sets
+Timed ADC sampling never waits on the CPU. While the gamepad is open,
+a cycle starts every 4 ms. ADC keys alone are sampled every 50 ms. Each axis in turn sets
 its mux, waits the settle time on a timer, starts a conversion and checks
 for completion on a timer. ADC keys follow the axes without a settle time.
 Each step runs for a few microseconds on the work loop. A cycle that is
@@ -207,8 +265,11 @@ same timing counters cover both converters.
 
 ## Tools
 
-`gamepadtest -l` lists evdev devices and capabilities. `gamepadtest` guides
-27 button and stick checks, and one more on a board with a Back button.
+`gamepadtest -l` lists evdev devices, capabilities and current switch states.
+`gamepadtest -w` prints the current lid state on the Keys device. It waits
+up to sixty seconds for both an open event and a close event.
+`gamepadtest` guides 27 button and stick checks, and one more on a board
+with a Back button.
 `gamepadtest -s` runs only the 8 stick checks. The volume buttons can also
 be on the kernel's own device for them.
 `gamepadtest -r` runs the vibration motor at three strengths.

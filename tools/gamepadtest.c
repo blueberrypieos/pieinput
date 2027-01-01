@@ -49,6 +49,54 @@ has(int fd, unsigned type, unsigned code)
 	return ioctl(fd, EVIOCGBIT(type, sizeof(bits)), bits) >= 0 && pi_bit(bits, code);
 }
 
+static int
+watch_lid(void)
+{
+	int fd = pi_open_device(PI_PRODUCT_KEYS);
+	if (fd < 0) { perror("gamepadtest: Keys device"); return 1; }
+	uint8_t state[PI_BITS(SW_CNT)] = { 0 };
+	if (!has(fd, EV_SW, SW_LID) ||
+	    ioctl(fd, EVIOCGSW(sizeof(state)), state) < 0) {
+		fprintf(stderr, "gamepadtest: cannot read SW_LID on Keys device\n");
+		close(fd);
+		return 1;
+	}
+	printf("SW_LID=%d %s\n", pi_bit(state, SW_LID), pi_bit(state, SW_LID) ? "closed" : "open");
+	puts(pi_bit(state, SW_LID) ? "Open and close the lid within 60 seconds." :
+	    "Close and open the lid within 60 seconds.");
+	fflush(stdout);
+	uint64_t deadline = pi_now_ms() + 60000;
+	unsigned seen = 0;
+	int failed = 0;
+	while (seen != 3) {
+		uint64_t now = pi_now_ms();
+		if (now >= deadline) { fprintf(stderr, "gamepadtest: lid timed out after 60 s\n"); failed = 1; break; }
+		struct pollfd p = { fd, POLLIN, 0 };
+		int ready = poll(&p, 1, (int)(deadline - now));
+		if (ready < 0 && errno == EINTR) { continue; }
+		if (ready < 0 || (p.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+			fprintf(stderr, "gamepadtest: lid device read failed\n"); failed = 1; break;
+		}
+		if (!(p.revents & POLLIN)) { continue; }
+		struct input_event ev;
+		ssize_t size = read(fd, &ev, sizeof(ev));
+		if (size < 0 && (errno == EAGAIN || errno == EINTR)) { continue; }
+		if (size != (ssize_t)sizeof(ev) || (ev.type == EV_SYN && ev.code == SYN_DROPPED)) {
+			fprintf(stderr, "gamepadtest: lid events lost\n"); failed = 1; break;
+		}
+		if (ev.type != EV_SW || ev.code != SW_LID) { continue; }
+		if (ev.value != 0 && ev.value != 1) {
+			fprintf(stderr, "gamepadtest: invalid lid value %d\n", ev.value); failed = 1; break;
+		}
+		printf("SW_LID=%d %s\n", ev.value, ev.value ? "closed" : "open");
+		fflush(stdout);
+		seen |= 1U << ev.value;
+	}
+	close(fd);
+	if (!failed) { puts("PASS: lid closed and opened on the Keys device"); }
+	return failed;
+}
+
 static void
 drain(int fd)
 {
@@ -186,8 +234,9 @@ main(int argc, char **argv)
 		if (pi_list_devices() < 0) { perror("gamepadtest"); return 1; }
 		return 0;
 	}
+	if (argc == 2 && strcmp(argv[1], "-w") == 0) { return watch_lid(); }
 	int sticks = argc == 2 && strcmp(argv[1], "-s") == 0;
-	if (argc != 1 && !sticks) { fprintf(stderr, "usage: gamepadtest [-l | -r | -s]\n"); return 2; }
+	if (argc != 1 && !sticks) { fprintf(stderr, "usage: gamepadtest [-l | -r | -s | -w]\n"); return 2; }
 	int pad = pi_open_device(PI_PRODUCT_GAMEPAD), keys = pi_open_device(PI_PRODUCT_KEYS);
 	if (pad < 0 || keys < 0) {
 		fprintf(stderr, "gamepadtest: one PIE Gamepad and one PIE Keys device are required\n");

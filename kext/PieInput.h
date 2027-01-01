@@ -22,10 +22,11 @@
 #include "../core/pieinput_mux.h"
 #include "../core/pieinput_sampler.h"
 #include "../core/pieinput_state.h"
+#include "../core/pieinput_uart.h"
 
 #define PI_TREE_NODES 2048
 #define PI_INPUT_NODES 16
-#define PI_INPUT_OIDS (15 + 7 * PI_MAX_AXES)
+#define PI_INPUT_OIDS (19 + 7 * PI_MAX_AXES)
 #define PI_ADC_HANDLE "PieInputADCHandle"
 
 uint64_t PieInputInterval(uint32_t us);
@@ -109,6 +110,31 @@ private:
 	void writeReg(unsigned, uint32_t);
 };
 
+class PieInputUART : public IOService
+{
+	OSDeclareDefaultStructors(PieInputUART);
+public:
+	IOService *probe(IOService *, SInt32 *) APPLE_KEXT_OVERRIDE;
+	bool start(IOService *) APPLE_KEXT_OVERRIDE;
+	void stop(IOService *) APPLE_KEXT_OVERRIDE;
+	void free(void) APPLE_KEXT_OVERRIDE;
+	bool configure(IOService *, const struct pi_uart &);
+	bool snapshot(int32_t [4], int32_t [4]);
+	void statistics(uint64_t [4]);
+	void quiesce(void);
+private:
+	IOLock *fLock;
+	IOMemoryMap *fMap;
+	volatile uint32_t *fRegs;
+	struct pi_uart_decoder fDecoder;
+	uint64_t fOverruns, fFraming;
+	uint32_t fHandle, fClockSelect, fClockGates, fRoute;
+	bool fPowered, fRestore, fPins, fStarted;
+	char fConsumer[32];
+	uint32_t readReg(unsigned);
+	void writeReg(unsigned, uint32_t);
+};
+
 class PieInputHub;
 
 class PieInputMCU
@@ -160,7 +186,8 @@ class PieInputHub
 public:
 	bool init(void);
 	void free(void);
-	bool startNode(IOService *);
+	bool acceptsUART(uint32_t);
+	bool startNode(IOService *, PieInputUART * = NULL);
 	void stopNode(uint32_t);
 	void shutdown(void);
 	unsigned bindings(void);
@@ -177,7 +204,7 @@ public:
 	void mcuTick(void);
 	bool quiet(void);
 private:
-	enum Kind { GPIOKeys, ADCKeys, Joystick, Controller };
+	enum Kind { GPIOKeys, ADCKeys, Joystick, Controller, UARTJoystick };
 	enum Phase { Pending, Starting, Ready, Failed, Stopped };
 #ifdef kPieGPIOGetWriter
 	struct MuxWriter {
@@ -197,6 +224,9 @@ private:
 		struct pi_joystick joy;
 		struct pi_mcu mcuConfig;
 		PieInputMCU *mcu;
+		struct pi_uart uartConfig;
+		PieInputUART *uart;
+		bool uartReady;
 		unsigned buttonBase, axisBase, buttonCount, axisCount;
 		struct pi_mux_line muxLines[2 * PI_MAX_AXES];
 		IOService *muxControllers[2 * PI_MAX_AXES];
@@ -229,6 +259,7 @@ private:
 		PieInputADC *adc;
 		struct pi_calibration calibration;
 		int32_t raw, flat, fuzz;
+		int centerPending;
 		bool treeInverse, trigger;
 	};
 	struct Slot {
@@ -250,6 +281,8 @@ private:
 	unsigned fADCCount;
 	unsigned fNodeCount, fButtonCount, fAxisCount, fBindings;
 	unsigned fAxisOrder[PI_MAX_AXES], fActiveAxes;
+	Node *fUART;
+	uint64_t fNextUART;
 	struct pi_sampler fSampler;
 	Slot fSlots[PI_SAMPLER_SLOTS];
 	unsigned fAxisSlots;
@@ -269,13 +302,14 @@ private:
 	int32_t fSettleUs, fPollHz;
 	char fModel[64];
 	struct evdev_dev *fGamepad, *fKeysDevice, *fConsoleDevice;
-	uint8_t fKeyDown[KEY_CNT];
+	uint8_t fKeyDown[KEY_CNT], fSwitchState[SW_CNT];
 	uint32_t fConsoleMask;
 	Control fControls[PI_INPUT_OIDS];
 	unsigned fControlCount;
 	bool collect(void);
-	bool setUp(Node &, IOService *);
+	bool setUp(Node &, IOService *, PieInputUART *);
 	unsigned keyCount(const Node &);
+	uint32_t keyType(const Node &, unsigned);
 	uint32_t keyCode(const Node &, unsigned);
 	static int32_t scaled(const Axis &);
 	void calibrate(const Node &, unsigned);
@@ -294,6 +328,8 @@ private:
 	void armDebounce(void);
 	void debounce(void);
 	void poll(void);
+	void armPoll(void);
+	void sampleUART(Node &, bool startup);
 	void configureSampler(bool, uint64_t);
 	void stopSampler(void);
 	void setSettle(void);

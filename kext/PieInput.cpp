@@ -42,10 +42,12 @@ static const struct sysctl_oid valueTemplate = SYSCTL_STRUCT_INIT(_hw, OID_AUTO,
 enum {
 	CTL_SETTLE, CTL_POLL, CTL_RAW, CTL_ADC_TIMEOUTS, CTL_ADC_MAX, CTL_CYCLE_MAX, CTL_ADC_MIN, CTL_STEP_MAX,
 	CTL_OVERRUNS, CTL_CONVERSIONS, CTL_CHECKS,
-	CTL_MCU_REPORTS, CTL_MCU_ERRORS, CTL_MCU_RESTARTS, CTL_AXIS = 256
+	CTL_MCU_REPORTS, CTL_MCU_ERRORS, CTL_MCU_RESTARTS,
+	CTL_UART_OVERRUNS, CTL_UART_FRAMING, CTL_UART_BROKEN, CTL_UART_GOOD, CTL_AXIS = 256
 };
 enum { AXIS_MIN, AXIS_CENTER, AXIS_MAX, AXIS_FLAT, AXIS_INVERT, AXIS_TRIGGER, AXIS_FIELDS };
-static_assert(PI_INPUT_OIDS == 15 + (1 + AXIS_FIELDS) * PI_MAX_AXES, "one root, fourteen scalars and each axis node with its fields");
+static_assert(PI_INPUT_OIDS == 2 + CTL_UART_GOOD + (1 + AXIS_FIELDS) * PI_MAX_AXES, "root, counters and axes");
+static_assert(EV_KEY == 1 && EV_SW == 5 && SW_MAX == 0x11, "DT input types and switch limit match evdev");
 
 PieInputHub *
 PieInputHub::fromOwner(OSObject *owner)
@@ -101,6 +103,7 @@ PieInputHub::collect(void)
 		if (pi_compatible(&fTree.api, i, "gpio-keys")) { kind = GPIOKeys; }
 		else if (pi_compatible(&fTree.api, i, "adc-keys")) { kind = ADCKeys; }
 		else if (pi_compatible(&fTree.api, i, "adc-joystick")) { kind = Joystick; }
+		else if (pi_compatible(&fTree.api, i, "miyoo,flip-sticks")) { kind = UARTJoystick; }
 		else if (pi_compatible(&fTree.api, i, "mangmi,air-x-pro-gamepad")) { kind = Controller; }
 		else { continue; }
 		if (fNodeCount == PI_INPUT_NODES) { return false; }
@@ -108,11 +111,13 @@ PieInputHub::collect(void)
 		Node &node = fNodes[nodeIndex];
 		node.treeNode = i;
 		node.kind = kind;
-		if (!pi_phandle(&fTree.api, i, &node.handle)) { return false; }
+		pi_node binding = kind == UARTJoystick ? fTree.api.parent(fTree.api.context, i) : i;
+		if (!pi_phandle(&fTree.api, binding, &node.handle)) { return false; }
 		snprintf(node.consumer, sizeof(node.consumer), "pieinput-%08x", node.handle);
 		int error = kind == GPIOKeys ? pi_parse_gpio_keys(&fTree.api, i, &node.gpio) :
 		    kind == ADCKeys ? pi_parse_adc_keys(&fTree.api, i, &node.keys) :
 		    kind == Joystick ? pi_parse_joystick(&fTree.api, i, &node.joy) :
+		    kind == UARTJoystick ? pi_parse_flip_sticks(&fTree.api, i, &node.joy, &node.uartConfig) :
 		    pi_parse_mcu(&fTree.api, i, &node.mcuConfig, &node.joy);
 		if (error != 0) {
 			node.phase = Failed;
@@ -129,7 +134,7 @@ PieInputHub::collect(void)
 				button.node = nodeIndex;
 				button.config = node.gpio.buttons[b];
 			}
-		} else if (kind == Joystick || kind == Controller) {
+		} else if (kind == Joystick || kind == Controller || kind == UARTJoystick) {
 			if (fButtonCount + node.mcuConfig.button_count > PI_MAX_BUTTONS) { return false; }
 			if (fAxisCount + node.joy.count > PI_MAX_AXES) { return false; }
 			bool duplicate = false;
@@ -152,6 +157,7 @@ PieInputHub::collect(void)
 				axis.local = a;
 				axis.calibration = { (int32_t)node.joy.axes[a].min, 0, (int32_t)node.joy.axes[a].max };
 				axis.calibration.center = pi_initial_center(axis.calibration.min, axis.calibration.max, -1);
+				if (kind == UARTJoystick) { axis.centerPending = PI_UART_CAPTURE_STARTUP; }
 				axis.treeInverse = axis.calibration.min > axis.calibration.max;
 				axis.flat = pi_scale_width(&axis.calibration, (int32_t)node.joy.axes[a].flat);
 				axis.fuzz = pi_scale_width(&axis.calibration, (int32_t)node.joy.axes[a].fuzz);
@@ -167,11 +173,27 @@ PieInputHub::collect(void)
 				Button &button = fButtons[fButtonCount++];
 				button.hub = this;
 				button.node = nodeIndex;
+				button.config.type = EV_KEY;
 				button.config.code = node.mcuConfig.codes[b];
 			}
 		}
 	}
 	return true;
+}
+
+bool
+PieInputHub::acceptsUART(uint32_t handle)
+{
+	return fGate->runActionBlock(^IOReturn {
+		if (fStopping || fSealed || fUART != NULL) { return kIOReturnNotReady; }
+		for (unsigned n = 0; n < fNodeCount; n++) {
+			const Node &node = fNodes[n];
+			if (node.kind == UARTJoystick && node.handle == handle && node.phase == Pending) {
+				return kIOReturnSuccess;
+			}
+		}
+		return kIOReturnNotFound;
+	}) == kIOReturnSuccess;
 }
 
 bool
@@ -237,6 +259,12 @@ PieInputHub::keyCount(const Node &node)
 }
 
 uint32_t
+PieInputHub::keyType(const Node &node, unsigned b)
+{
+	return node.kind == ADCKeys ? EV_KEY : fButtons[node.buttonBase + b].config.type;
+}
+
+uint32_t
 PieInputHub::keyCode(const Node &node, unsigned b)
 {
 	return node.kind == ADCKeys ? node.keys.buttons[b].code : fButtons[node.buttonBase + b].config.code;
@@ -258,10 +286,15 @@ PieInputHub::calibrate(const Node &node, unsigned a)
 }
 
 bool
-PieInputHub::setUp(Node &node, IOService *provider)
+PieInputHub::setUp(Node &node, IOService *provider, PieInputUART *uart)
 {
+	if (node.kind == UARTJoystick) {
+		node.uart = uart;
+		uart->retain();
+		if (!uart->configure(provider, node.uartConfig)) { return false; }
+	}
 	IORegistryEntry *dtNode = fTree.entry(node.treeNode);
-	node.pins = node.kind != ADCKeys || dtNode->getProperty("pinctrl-0") != NULL;
+	node.pins = (node.kind != ADCKeys && node.kind != UARTJoystick) || dtNode->getProperty("pinctrl-0") != NULL;
 	if (PieGPIOApplyPinctrl(dtNode, node.consumer, kPieGPIOWaitNs) != kIOReturnSuccess) { return false; }
 	if (node.kind == GPIOKeys) {
 		for (unsigned b = 0; b < node.gpio.count; b++) {
@@ -285,6 +318,8 @@ PieInputHub::setUp(Node &node, IOService *provider)
 			node.keyThresholds[b] = node.keys.buttons[b].press_uv;
 		}
 		node.keyIndex = pi_adc_key(-1, uv, node.keyThresholds, node.keys.count, node.keys.release_uv);
+	} else if (node.kind == UARTJoystick) {
+		sampleUART(node, true);
 	} else if (node.kind == Controller) {
 		for (unsigned a = 0; a < node.axisCount; a++) {
 			Axis &axis = fAxes[node.axisBase + a];
@@ -407,6 +442,7 @@ void
 PieInputHub::releaseNode(Node &node)
 {
 	stopController(node);
+	if (node.uart != NULL) { node.uart->quiesce(); OSSafeReleaseNULL(node.uart); }
 	if (node.pins) { PieGPIOReleaseAll(node.consumer); node.pins = false; }
 	drainGPIO(node);
 	clearNodeEdges(node);
@@ -426,7 +462,7 @@ PieInputHub::releaseNode(Node &node)
 }
 
 bool
-PieInputHub::startNode(IOService *provider)
+PieInputHub::startNode(IOService *provider, PieInputUART *uart)
 {
 	uint32_t handle;
 	if (!PieGPIOReadPHandle(provider, &handle)) { return false; }
@@ -434,19 +470,25 @@ PieInputHub::startNode(IOService *provider)
 	Node *node = NULL;
 	for (unsigned n = 0; n < fNodeCount; n++) { if (fNodes[n].handle == handle) { node = &fNodes[n]; break; } }
 	IOReturn begin = fGate->runActionBlock(^IOReturn {
-		if (!fStopping && !fSealed && node != NULL && node->phase == Pending) {
+		if (!fStopping && !fSealed && node != NULL && node->phase == Pending &&
+		    (node->kind == UARTJoystick) == (uart != NULL) && (uart == NULL || fUART == NULL)) {
 			node->phase = Starting;
 			return kIOReturnSuccess;
 		}
 		return kIOReturnNotReady;
 	});
 	if (begin != kIOReturnSuccess) { IOLockUnlock(fLifecycle); return false; }
-	bool ready = setUp(*node, provider);
+	bool ready = setUp(*node, provider, uart);
 	IOReturn activation = fGate->runActionBlock(^IOReturn {
 		if (ready && !fStopping && !fSealed) {
 			node->phase = Ready;
 			node->bound = true;
 			fBindings++;
+			if (uart != NULL) {
+				fUART = node;
+				fNextUART = mach_absolute_time() + PieInputInterval(PI_UART_CLOSED_US);
+				armPoll();
+			}
 			if (fAssemblyDeadline == 0) {
 				fAssemblyDeadline = mach_absolute_time() + PieInputInterval(10000000);
 				fAssemblyTimer->wakeAtTime(fAssemblyDeadline);
@@ -603,6 +645,7 @@ PieInputHub::assemble(void)
 		pad |= node.axisCount != 0;
 		for (unsigned b = 0; b < keyCount(node); b++) {
 			uint32_t code = keyCode(node, b);
+			if (keyType(node, b) == EV_SW) { keys = true; continue; }
 			if (code == 0) { continue; }
 			if (pi_is_button(code)) { pad = true; }
 			else {
@@ -634,6 +677,14 @@ PieInputHub::assemble(void)
 		if (node.phase != Ready) { continue; }
 		for (unsigned b = 0; b < keyCount(node); b++) {
 			uint32_t code = keyCode(node, b);
+			if (keyType(node, b) == EV_SW) {
+				if (fKeysDevice != NULL) {
+					evdev_support_event(fKeysDevice, EV_SW);
+					evdev_support_sw(fKeysDevice, (uint16_t)code);
+					fSwitchState[code] = 0xff;
+				}
+				continue;
+			}
 			if (code == 0) { continue; }
 			struct evdev_dev *device = pi_is_button(code) ? fGamepad : fKeysDevice;
 			if (device != NULL) { evdev_support_event(device, EV_KEY); evdev_support_key(device, (uint16_t)code); }
@@ -692,10 +743,12 @@ void
 PieInputHub::reportKeys(void)
 {
 	if (!fSealed) { return; }
-	uint8_t states[KEY_CNT] = { 0 };
+	uint8_t states[KEY_CNT] = { 0 }, switches[SW_CNT] = { 0 };
 	for (unsigned b = 0; b < fButtonCount; b++) {
 		const Button &button = fButtons[b];
-		if (fNodes[button.node].phase == Ready && button.value) { states[button.config.code] = 1; }
+		if (fNodes[button.node].phase != Ready || !button.value) { continue; }
+		if (button.config.type == EV_SW) { switches[button.config.code] = 1; }
+		else { states[button.config.code] = 1; }
 	}
 	for (unsigned n = 0; n < fNodeCount; n++) {
 		const Node &node = fNodes[n];
@@ -705,6 +758,14 @@ PieInputHub::reportKeys(void)
 		}
 	}
 	bool padChanged = false, keysChanged = false;
+	for (unsigned code = 0; code < SW_CNT; code++) {
+		if (switches[code] == fSwitchState[code]) { continue; }
+		fSwitchState[code] = switches[code];
+		if (fKeysDevice != NULL) {
+			evdev_push_sw(fKeysDevice, (uint16_t)code, switches[code]);
+			keysChanged = true;
+		}
+	}
 	for (unsigned code = 0; code < KEY_CNT; code++) {
 		if (states[code] == fKeyDown[code]) { continue; }
 		fKeyDown[code] = states[code];
@@ -1008,18 +1069,57 @@ PieInputHub::configureSampler(bool open, uint64_t at)
 		    PieInputInterval(limits.timeoutUs) };
 	}
 	setSettle();
-	uint64_t wake = pi_sampler_start(&fSampler, at);
+	pi_sampler_start(&fSampler, at);
+	if (fUART != NULL && open) { fNextUART = at; }
+	armPoll();
+}
+
+void
+PieInputHub::armPoll(void)
+{
+	uint64_t wake = fSampler.wake;
+	if (fUART != NULL && (wake == 0 || fNextUART < wake)) { wake = fNextUART; }
 	if (wake != 0) { fPollTimer->wakeAtTime(wake); }
 	else { fPollTimer->cancelTimeout(); }
 }
 
 void
+PieInputHub::sampleUART(Node &node, bool startup)
+{
+	int32_t raw[4] = {}, first[4] = {};
+	if (startup) {
+		uint64_t deadline = mach_absolute_time() + PieInputInterval(250000);
+		while (mach_absolute_time() < deadline) {
+			if (node.uart->snapshot(raw, first)) { node.uartReady = true; break; }
+			IOSleep(1);
+		}
+		if (!node.uartReady) { IOLog("pieinput: UART1 waiting for first stick frame\n"); }
+	} else { node.uartReady = node.uart->snapshot(raw, first); }
+	bool report = !startup && fOpen && fGamepadRegistered;
+	for (unsigned a = 0; a < node.axisCount; a++) {
+		Axis &axis = fAxes[node.axisBase + a];
+		const struct pi_axis_spec &spec = node.joy.axes[a];
+		if (startup && !node.uartReady) { axis.centerPending = PI_UART_CAPTURE_LATE; }
+		axis.raw = pi_uart_axis_sample(&axis.calibration, &axis.centerPending, node.uartReady,
+		    first[spec.index], raw[spec.index], spec.flat);
+		if (report) { evdev_push_abs(fGamepad, (uint16_t)spec.code, scaled(axis)); }
+	}
+	if (report) { evdev_sync(fGamepad); countRate(); reportConsole(); }
+}
+
+void
 PieInputHub::poll(void)
 {
-	if (fStopping || !fSealed) { return; }
+	if (fStopping) { return; }
 	uint64_t start = mach_absolute_time();
-	uint64_t wake = pi_sampler_run(&fSampler, &samplerOps, this);
-	if (wake != 0) { fPollTimer->wakeAtTime(wake); }
+	if (fUART != NULL && start >= fNextUART) {
+		sampleUART(*fUART, false);
+		uint64_t period = PieInputInterval(fOpen ? 4000 : PI_UART_CLOSED_US);
+		fNextUART += period;
+		if (fNextUART <= start) { fNextUART = start + period; }
+	}
+	if (fSealed) { pi_sampler_run(&fSampler, &samplerOps, this); }
+	armPoll();
 	uint64_t elapsed = PieInputNanoseconds(mach_absolute_time() - start);
 	if (elapsed > fStepMaxNs) { fStepMaxNs = elapsed; }
 }
@@ -1079,6 +1179,12 @@ PieInputHub::registerControls(void)
 		addControl(children, "mcu_reports", CTLTYPE_QUAD | CTLFLAG_RD, CTL_MCU_REPORTS, "QU");
 		addControl(children, "mcu_errors", CTLTYPE_QUAD | CTLFLAG_RD, CTL_MCU_ERRORS, "QU");
 		addControl(children, "mcu_restarts", CTLTYPE_QUAD | CTLFLAG_RD, CTL_MCU_RESTARTS, "QU");
+	}
+	if (fUART != NULL) {
+		addControl(children, "uart_overruns", CTLTYPE_QUAD | CTLFLAG_RD, CTL_UART_OVERRUNS, "QU");
+		addControl(children, "uart_framing_errors", CTLTYPE_QUAD | CTLFLAG_RD, CTL_UART_FRAMING, "QU");
+		addControl(children, "uart_broken_frames", CTLTYPE_QUAD | CTLFLAG_RD, CTL_UART_BROKEN, "QU");
+		addControl(children, "uart_good_frames", CTLTYPE_QUAD | CTLFLAG_RD, CTL_UART_GOOD, "QU");
 	}
 	const char *fields[] = { "min", "center", "max", "flat", "invert", "trigger" };
 	for (unsigned a = 0; a < fActiveAxes; a++) {
@@ -1158,6 +1264,11 @@ PieInputHub::control(int selector, struct sysctl_req *req)
 				out->quad += values[selector - CTL_MCU_REPORTS];
 			}
 			out->bytes = sizeof(out->quad);
+		} else if (selector >= CTL_UART_OVERRUNS && selector <= CTL_UART_GOOD && fUART != NULL) {
+			uint64_t values[4];
+			fUART->uart->statistics(values);
+			out->quad = values[selector - CTL_UART_OVERRUNS];
+			out->bytes = sizeof(out->quad);
 		} else if (selector >= CTL_AXIS) {
 			unsigned a = (unsigned)(selector - CTL_AXIS) / AXIS_FIELDS;
 			unsigned field = (unsigned)(selector - CTL_AXIS) % AXIS_FIELDS;
@@ -1184,7 +1295,12 @@ PieInputHub::control(int selector, struct sysctl_req *req)
 				if (!pi_calibration_valid(&next) || next.min > (int32_t)limit || next.max > (int32_t)limit ||
 				    (next.min < next.max) != (axis.calibration.min < axis.calibration.max)) {
 					out->error = EINVAL;
-				} else { axis.calibration = next; }
+				} else {
+					axis.calibration = next;
+					axis.centerPending = 0;
+					const Node &node = fNodes[axis.node];
+					if (node.kind == UARTJoystick && !node.uartReady) { axis.raw = next.center; }
+				}
 			}
 		} else { out->error = ENOENT; }
 		return kIOReturnSuccess;

@@ -1,3 +1,10 @@
+pieinput (5) blueberry-pie-os; urgency=medium
+
+  * Read the sticks and lid switch of the Miyoo Flip V2.
+  * gamepadtest -w checks the lid.
+
+ -- Maxwell <maxwell@blueberrypieos.com>  Fri, 01 Jan 2027 15:00:00 +0000
+
 pieinput (4) blueberry-pie-os; urgency=medium
 
   * Read the MANGMI Air X Pro's buttons, sticks and triggers from its

@@ -1,11 +1,11 @@
 .\" SPDX-License-Identifier: BSD-2-Clause
 .\" Copyright (c) 2026 The Blueberry Pie OS Authors
-.TH GAMEPADTEST 1 "28 December 2026" "pieinput 4"
+.TH GAMEPADTEST 1 "1 January 2027" "pieinput 5"
 .SH NAME
 gamepadtest \- list input devices or test gamepad controls
 .SH SYNOPSIS
 .B gamepadtest
-.RB [ \-l | \-r | \-s ]
+.RB [ \-l | \-r | \-s | \-w ]
 .SH DESCRIPTION
 Without an option,
 .B gamepadtest
@@ -32,13 +32,21 @@ It grabs the gamepad during the test to suppress console mappings.
 .TP
 .B \-l
 List evdev devices with names, bus and device IDs, event types,
-key codes and absolute-axis ranges, flat and fuzz values.
+key codes, switch codes and current states, and absolute-axis ranges,
+flat and fuzz values.
 .TP
 .B \-r
 Run the vibration motor at three strengths, and then stop it early.
 .TP
 .B \-s
 Test only the sticks.
+.TP
+.B \-w
+Print the current SW_LID state on the Keys device.
+Zero means open and one means closed.
+Watch for both a close event and an open event within sixty seconds.
+A missing switch, a dropped event or a timeout fails the check.
+This option leaves the gamepad free.
 .SH EXIT STATUS
 Zero means that every requested check passed.
 One means a failure or an unavailable device.

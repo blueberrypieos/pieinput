@@ -18,7 +18,8 @@ Depends: base-files (>= 10), blueberry-pie-os-init (>= 8),
 Description: buttons and analogue sticks as input devices
  pieinput.kext combines device-tree buttons and joystick axes into evdev
  gamepad and key devices. It supports GPIO keys, RK3566 SARADC controls,
- H616 GPADC sticks and the controller, stick lights and vibration of the
+ H616 GPADC sticks and the UART sticks and lid switch of the Miyoo Flip V2.
+ It also supports the controller, stick lights and vibration of the
  MANGMI Air X Pro.
  gamepadtest guides control checks. joycal calibrates the sticks and saves
  their settings.

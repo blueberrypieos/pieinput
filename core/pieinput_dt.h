@@ -32,7 +32,7 @@ enum pi_dt_error {
 };
 
 struct pi_gpio_button {
-	uint32_t code, debounce_ms;
+	uint32_t type, code, debounce_ms;
 	uint8_t cells[16];
 	unsigned cell_bytes;
 };
@@ -77,6 +77,11 @@ struct pi_mcu {
 	uint32_t codes[PI_MCU_BUTTONS];
 	uint8_t power[PI_MCU_POWER][16], boot[2][16], reset[16];
 	uint8_t buttons_ready[16], axes_ready[16];
+};
+
+struct pi_uart {
+	uint64_t address, size;
+	uint32_t speed;
 };
 
 struct pi_saradc {
@@ -251,18 +256,23 @@ pi_parse_gpio_keys(const struct pi_dt *dt, pi_node n, struct pi_gpio_keys *out)
 		if (p == NULL || (len != 12 && len != 16) || !pi_cell(dt, child, "linux,code", &b->code)) {
 			return PI_DT_PROPERTY;
 		}
-		if (b->code == 0 || b->code > 0x2ff) { return PI_DT_RANGE; }
 		int error = pi_gpio_spec(dt, p, len);
 		if (error != 0) { return error; }
 		b->cell_bytes = (unsigned)len;
 		memcpy(b->cells, p, len);
+		b->type = 1;
+		if (pi_property(dt, child, "linux,input-type", &len) != NULL &&
+		    !pi_cell(dt, child, "linux,input-type", &b->type)) { return PI_DT_PROPERTY; }
+		if (b->type != 1 && b->type != 5) { return PI_DT_RANGE; }
+		if (b->type == 1 ? b->code == 0 || b->code > 0x2ff : b->code > 0x11) { return PI_DT_RANGE; }
 		b->debounce_ms = fallback;
 		if (pi_property(dt, child, "debounce-interval", &len) != NULL &&
 		    !pi_cell(dt, child, "debounce-interval", &b->debounce_ms)) { return PI_DT_PROPERTY; }
 		if (b->debounce_ms > 1000) { return PI_DT_RANGE; }
 		for (unsigned j = 0; j < out->count; j++) {
-			if (out->buttons[j].code == b->code || (out->buttons[j].cell_bytes == b->cell_bytes &&
-			    memcmp(out->buttons[j].cells, b->cells, b->cell_bytes - 4) == 0)) {
+			const struct pi_gpio_button *other = &out->buttons[j];
+			if ((other->type == b->type && other->code == b->code) ||
+			    (other->cell_bytes == b->cell_bytes && memcmp(other->cells, b->cells, b->cell_bytes - 4) == 0)) {
 				return PI_DT_DUPLICATE;
 			}
 		}
@@ -517,6 +527,54 @@ pi_parse_joystick(const struct pi_dt *dt, pi_node n, struct pi_joystick *out)
 		out->count++;
 	}
 	if (out->count != count) { return PI_DT_PROPERTY; }
+	pi_sort_axes(out);
+	return PI_DT_OK;
+}
+
+static inline int
+pi_parse_flip_sticks(const struct pi_dt *dt, pi_node n, struct pi_joystick *out, struct pi_uart *uart)
+{
+	memset(out, 0, sizeof(*out));
+	memset(uart, 0, sizeof(*uart));
+	pi_node parent = dt->parent(dt->context, n);
+	if (!pi_enabled(dt, n) || !pi_compatible(dt, n, "miyoo,flip-sticks") || parent == 0 ||
+	    !pi_compatible(dt, parent, "rockchip,rk3568-uart") ||
+	    !pi_compatible(dt, parent, "snps,dw-apb-uart")) { return PI_DT_PROVIDER; }
+	int error = pi_validate_pinctrl(dt, parent);
+	if (error == 0) { error = pi_validate_pinctrl(dt, n); }
+	if (error != 0) { return error; }
+	uint32_t shift, width;
+	if (!pi_cell(dt, parent, "reg-shift", &shift) || !pi_cell(dt, parent, "reg-io-width", &width) ||
+	    !pi_cell(dt, n, "current-speed", &uart->speed)) { return PI_DT_PROPERTY; }
+	if (shift != 2 || width != 4 || uart->speed != 9600) { return PI_DT_RANGE; }
+	size_t len;
+	const uint8_t *p = pi_property(dt, parent, "reg", &len);
+	if (p == NULL || len != 16) { return PI_DT_PROPERTY; }
+	uart->address = dt->native ? pi_le64(p) : (uint64_t)pi_be32(p) << 32 | pi_be32(p + 4);
+	uart->size = dt->native ? pi_le64(p + 8) : (uint64_t)pi_be32(p + 8) << 32 | pi_be32(p + 12);
+	if ((!dt->native && uart->address != 0xfe650000ULL) || uart->size != 0x100) { return PI_DT_RANGE; }
+	p = pi_property(dt, parent, "pinctrl-0", &len);
+	if (p == NULL || len == 0) { return PI_DT_PROPERTY; }
+	for (unsigned i = 0; ; i++) {
+		pi_node child = dt->child(dt->context, parent, i);
+		if (child == 0) { break; }
+		if (child != n && pi_enabled(dt, child) && pi_compatible(dt, child, "miyoo,flip-sticks")) {
+			return PI_DT_DUPLICATE;
+		}
+	}
+	for (unsigned i = 0; ; i++) {
+		pi_node child = dt->child(dt->context, n, i);
+		if (child == 0) { break; }
+		if (!pi_enabled(dt, child)) { continue; }
+		if (out->count == 4) { return PI_DT_CAPACITY; }
+		error = pi_parse_axis(dt, child, 4, out);
+		if (error != 0) { return error; }
+		struct pi_axis_spec *axis = &out->axes[out->count];
+		axis->route.raw_max = UINT8_MAX;
+		if (axis->min > UINT8_MAX || axis->max > UINT8_MAX || axis->trigger) { return PI_DT_RANGE; }
+		out->count++;
+	}
+	if (out->count != 4) { return PI_DT_PROPERTY; }
 	pi_sort_axes(out);
 	return PI_DT_OK;
 }

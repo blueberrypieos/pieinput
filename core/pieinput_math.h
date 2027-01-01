@@ -43,7 +43,6 @@ pi_program_axis(const struct pi_calibration *current, const struct pi_calibratio
 	    (current->min < current->max) != (next->min < next->max)) { return -1; }
 	int inverse = next->min > next->max, error;
 	int32_t limit = pi_high(pi_high(current->min, current->max), pi_high(next->min, next->max));
-	if (limit < 1023) { limit = 1023; }
 	if ((error = write_value(context, PI_CAL_MIN, inverse ? limit : 0)) != 0 ||
 	    (error = write_value(context, PI_CAL_MAX, inverse ? 0 : limit)) != 0 ||
 	    (error = write_value(context, PI_CAL_CENTER, next->center)) != 0 ||
